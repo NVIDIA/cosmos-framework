@@ -13,7 +13,7 @@ import shutil
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,12 +158,28 @@ from cosmos_framework.inference.services.native_prompt_upsampling import (
 )
 from cosmos_framework.runtime.launch.script_init import get_rank, get_world_size
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import (
+    record_uncounted_work,
+    start_generation_pass,
+)
 from cosmos_framework.runtime.profiling.timers import TrainingTimer
 
 if TYPE_CHECKING:
     from cosmos_framework.contracts.inference import InferenceExecutionPort
     from cosmos_framework.inference.services.guardrails.core import GuardrailRunner
 
+
+# Timer scopes that run model inference (denoising and decoding; conditioning encode when the executor does it inside
+# the generate call). Input preparation, guardrails and ``save_outputs`` are outside. A caller that sets
+# ``Inferencer.active_scope`` is told when one of these scopes is entered and left. The autoregressive dispatch is not
+# listed: its timer scope also encloses the output writer, so ``ar_dispatch`` opens ``Inferencer._active_inference``
+# around the model and decode calls only.
+INFERENCE_ACTIVE_SCOPES = frozenset(
+    {
+        "OmniMoTModel.generate_samples_from_batch",
+        "OmniMoTModel.decode_sound",
+    }
+)
 
 _SUPPORTED_FIELDS = frozenset(
     "name model output_dir extra seed num_outputs defaults_file model_mode prompt prompt_path editing_instruction "
@@ -342,6 +358,8 @@ def _validate_supported(
             # T4d: the joint camera + LiDAR arm of a causal multiview student with a LiDAR tokenizer (legacy args.py:1944-1950 fields);
             # row 14: the bidirectional joint camera + LiDAR arm of a checkpoint that publishes its LiDAR tokenizer
             supported = supported | lidar_ar_requests.JOINT_LIDAR_REQUEST_FIELDS
+            if allow_autoregressive and allow_joint_lidar:
+                supported = supported | {"joint_ar_use_persistent_kv"}
         if radar_admitted:
             # row 14: the bidirectional camera + radar / camera + LiDAR + radar arms (legacy args.py radar field; joint with cameras only)
             # shift_radar: radar's own sampling shift (refused above unless the request carries a radar hint)
@@ -642,6 +660,26 @@ def _resolve_parallelism(
     return dp_shard_size, cp_size, cfgp_size
 
 
+def _initial_parallelism(
+    requested: dict[str, Any], world_size: int, *, allow_serial_cfg: bool
+) -> tuple[ParallelismArgs, tuple[int, int, int], ValueError | None]:
+    setup = _setup_parallelism(**requested, world_size=world_size)
+    try:
+        sizes = _resolve_parallelism(**requested, world_size=world_size, setup=setup)
+    except ValueError as error:
+        # With automatic CFG, an explicit CP can fit once radar selects serial guidance.
+        if not allow_serial_cfg or requested["cfgp_size"] != 0 or setup.cfgp_size == 1:
+            raise
+        serial = {**requested, "cfgp_size": 1}
+        candidate = _setup_parallelism(**serial, world_size=world_size)
+        try:
+            sizes = _resolve_parallelism(**serial, world_size=world_size, setup=candidate)
+        except ValueError:
+            raise error from None
+        return candidate, sizes, error
+    return setup, sizes, None
+
+
 def _init_distributed() -> None:
     from cosmos_framework.parallelism import context
 
@@ -700,9 +738,7 @@ def _validate_request(
     if request.multiview is not None and not mode.is_action:  # legacy: args.py:2330-2331 (build_sample's key)
         defaults_key = "multiview"
     defaults = (
-        json.loads(request.defaults_file.read_text())
-        if request.defaults_file is not None
-        else _load_modality_defaults(defaults_key)
+        request.load_custom_defaults() if request.defaults_file is not None else _load_modality_defaults(defaults_key)
     )
     effective = _deep_merge(defaults, request.model_dump(exclude_none=True))
     _validate_supported(
@@ -769,6 +805,14 @@ def _build_sample(request: OmniSampleOverrides, settings: Any, *, allow_autoregr
     return sample
 
 
+def _merge_sample_overrides(request: OmniSampleOverrides, overrides: OmniSampleOverrides | None) -> OmniSampleOverrides:
+    if overrides is None:
+        return request
+    return OmniSampleOverrides.model_validate(
+        _deep_merge(request.model_dump(exclude_none=True), overrides.model_dump(exclude_none=True))
+    )
+
+
 def _prepare_requests(
     input_paths: list[Path],
     output_dir: Path,
@@ -791,10 +835,8 @@ def _prepare_requests(
     names: set[str] = set()
     for original in loaded:
         request = original.model_copy(deep=True)
-        if requests is not None and overrides is not None:
-            request = OmniSampleOverrides.model_validate(
-                _deep_merge(request.model_dump(exclude_none=True), overrides.model_dump(exclude_none=True))
-            )
+        if requests is not None:
+            request = _merge_sample_overrides(request, overrides)
         if request.name is None:
             raise ValueError("In-memory requests require a name.")
         if request.name in names:
@@ -829,6 +871,7 @@ def _build_samples(
     write_receipts: bool = True,
     allow_autoregressive: bool = False,
     snapshot_config: Any = None,
+    causal_cfgp_size: int = 1,
 ) -> tuple[list[OmniSampleArgs], list[SampleOutputs]]:
     settings = request_settings(view, metadata=snapshot_config)
     samples = []
@@ -839,7 +882,10 @@ def _build_samples(
             continue
         request, requested_args = item
         try:
-            samples.append(_build_sample(request, settings, **_ar_admission(allow_autoregressive)))
+            sample = _build_sample(request, settings, **_ar_admission(allow_autoregressive))
+            if sample.radar is not None:
+                multiview_ar_requests.refuse_causal_radar_cfgp(causal_cfgp_size)
+            samples.append(sample)
         except ValueError as error:
             skipped.append(_skip_receipt(request, requested_args, error, skip_invalid_samples, write=write_receipts))
     return _finalize_sample_args_list(samples), skipped
@@ -1164,7 +1210,9 @@ class GuardrailBlockedError(ValueError):
 
 
 @contextmanager
-def sync_distributed_errors(device: torch.device | None = None) -> Iterator[None]:
+def sync_distributed_errors(
+    device: torch.device | None = None, *, group: dist.ProcessGroup | None = None
+) -> Iterator[None]:
     """Synchronize the error state across all ranks: every rank raises when any rank failed.
 
     Resident callers (legacy: ``cosmos3.common.inference.sync_distributed_errors()``) pass no device; the flag then
@@ -1182,15 +1230,15 @@ def sync_distributed_errors(device: torch.device | None = None) -> Iterator[None
     except Exception as e:
         error_flag += 1
         local_error = e
-    dist.all_reduce(error_flag, op=dist.ReduceOp.SUM)
+    dist.all_reduce(error_flag, op=dist.ReduceOp.SUM, group=group)
     if error_flag.item() > 0:
         error_code = (
             (local_error.stage, local_error.sample_name)
             if isinstance(local_error, GuardrailBlockedError)
             else (("technical_error", None) if local_error is not None else None)
         )
-        error_codes = [None] * dist.get_world_size()
-        dist.all_gather_object(error_codes, error_code)
+        error_codes = [None] * dist.get_world_size(group)
+        dist.all_gather_object(error_codes, error_code, group=group)
         failures = {code for code in error_codes if code is not None}
         if len(failures) == 1 and next(iter(failures))[0] in {"text_guardrail", "video_guardrail"}:
             code, sample_name = next(iter(failures))
@@ -1203,6 +1251,15 @@ def sync_distributed_errors(device: torch.device | None = None) -> Iterator[None
         if isinstance(local_error, GuardrailBlockedError):
             raise RuntimeError("Generation had inconsistent failures across GPU ranks.") from local_error
         raise local_error if local_error else RuntimeError("A different GPU rank failed.")
+
+
+def require_matching_inference_mesh(mesh: tuple[int, ...]) -> None:
+    """Check the preflight result across ranks before the loader creates mesh collectives."""
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        meshes: list[tuple[int, ...] | None] = [None] * dist.get_world_size()
+        dist.all_gather_object(meshes, mesh)
+        if any(other != mesh for other in meshes):
+            raise ValueError(f"Distributed inference preflight selected different parallelism degrees: {meshes}.")
 
 
 @dataclass
@@ -1295,8 +1352,35 @@ def _supplied_action_cameras(batch: list[OmniSampleArgs], data: dict[str, Any]) 
     ]
 
 
+def _is_standard_inference(sample: OmniSampleArgs) -> bool:
+    """Only plain image/video generation has a verified single-device timing boundary per rank."""
+    return (
+        sample.model_mode in (ModelMode.TEXT2IMAGE, ModelMode.TEXT2VIDEO, ModelMode.IMAGE2VIDEO)
+        and not sample.autoregressive
+        and sample.multiview is None
+        and sample.lidar is None
+        and sample.camera_trajectory is None
+        and sample.edited_first_frame_path is None
+        and sample.editing_instruction is None
+        and sample.lr_vision_path is None
+        and sample.sound_path is None
+        and not sample.enable_sound
+        and not sample.native_prompt_upsampling
+        and sample.vision_tokenizer_resolution is None
+        and not control_requests.transfer_hints(sample)
+    )
+
+
 class Inferencer:
     """Run standalone requests or adopt a trainer's existing executor by reference."""
+
+    inference_context: Callable[[torch.device, bool], contextlib.AbstractContextManager[None]] | None = None
+    """Optional per-device measurement scope; the bool marks qualified eager image/video inference.
+
+    Warmup never enters this scope. Unsupported paths enter once with False around
+    the full pass, so observers can report unavailable coverage instead of zero.
+    The callback owns device synchronization; it must not introduce collectives.
+    """
 
     transfer_output_video_chunk_callback: Callable[[torch.Tensor], None] | None = None
     """Optional output-rank callback for decoded Transfer chunks in ``[-1, 1]`` (legacy inference.py:3163); the batched
@@ -1351,6 +1435,9 @@ class Inferencer:
         self.compile_dynamic = compile_dynamic
         self._timer = None
         self._timer_context = []
+        # Optional neutral hook: a factory returning a context manager for each INFERENCE_ACTIVE_SCOPES entry. The
+        # framework does not know the caller; the caller owns timing, synchronization and aggregation.
+        self.active_scope: Callable[[str], AbstractContextManager[Any]] | None = None
         self._benchmark_warmup = 0
         self._config_view: InferenceConfigView | None = None
         self._active_view: InferenceConfigView | None = None
@@ -1533,8 +1620,8 @@ class Inferencer:
 
         Requests are already resolved with ``settings``. Every rank enters this iterator,
         including non-writers and ranks whose last batches are collective padding.
-        A single-view Transfer batch carries no raw data (``{}``, as legacy ``get_sample_data``): the prepared-batch
-        entry loads its control media. Multiview chunk receivers use ``generate_requests`` rather than the raw-batch path.
+        Single-view Transfer and joint sensor batches carry no raw data (``{}``). Their generation arms load their
+        own control media. Multiview chunk receivers use ``generate_requests`` rather than the raw-batch path.
         """
         settings = self.settings
         replica_id, num_replicas, writer = self._replica_layout()
@@ -1566,7 +1653,11 @@ class Inferencer:
                     padding=batch[0].output_dir is None,
                     collect_data=True,
                 )
-                data_batch = _merge_data_batches(prepared["data_batches"])
+                data_batch = (
+                    {}
+                    if any(job is not None for job in prepared["joint_sensor_jobs"])
+                    else _merge_data_batches(prepared["data_batches"])
+                )
             yield batch, data_batch
 
     def sample_data(self, sample_args: OmniSampleArgs) -> dict[str, Any]:
@@ -1590,7 +1681,7 @@ class Inferencer:
                 padding=sample_args.output_dir is None,
                 collect_data=True,
             )
-        return prepared["data_batches"][0]
+        return {} if any(job is not None for job in prepared["joint_sensor_jobs"]) else prepared["data_batches"][0]
 
     def generate(self, prompts: Sequence[str], **kwargs: Any) -> list[torch.Tensor]:
         """Sample through the existing executor, preserving its training state."""
@@ -1826,11 +1917,32 @@ class Inferencer:
             return {**outputs, "vision": decoded}
 
     def _get_timer(self, func_name: str) -> Any:
+        active_scope = self.active_scope if func_name in INFERENCE_ACTIVE_SCOPES else None
+        if self._timer is None:
+            return contextlib.nullcontext() if active_scope is None else active_scope(func_name)
+        timer_name = f"[{'.'.join(self._timer_context)}] {func_name}" if self._timer_context else func_name
+        if active_scope is None:
+            return self._timer(timer_name)
+        return self._timed_active_scope(func_name, timer_name, active_scope)
+
+    def _get_benchmark_timer(self, func_name: str) -> Any:
+        """The benchmark timer of ``func_name`` without the inference-active scope."""
         if self._timer is None:
             return contextlib.nullcontext()
-        if self._timer_context:
-            func_name = f"[{'.'.join(self._timer_context)}] {func_name}"
-        return self._timer(func_name)
+        return self._timer(f"[{'.'.join(self._timer_context)}] {func_name}" if self._timer_context else func_name)
+
+    def _active_inference(self, func_name: str = "OmniMoTModel.generate_samples_from_batch") -> Any:
+        """The inference-active scope alone, a no-op when no caller set ``active_scope``."""
+        if self.active_scope is None:
+            return contextlib.nullcontext()
+        return self.active_scope(func_name)
+
+    @contextmanager
+    def _timed_active_scope(
+        self, func_name: str, timer_name: str, active_scope: Callable[[str], AbstractContextManager[Any]]
+    ) -> Iterator[None]:
+        with active_scope(func_name), self._timer(timer_name):
+            yield
 
     def _record_timer_result(self, func_name: str, duration_s: float) -> None:
         """Record a benchmark result that cannot be expressed as one lexical context (legacy common/inference.py:274)."""
@@ -1869,26 +1981,30 @@ class Inferencer:
     ) -> SampleOutputs | None:
         executor = self.executor
         assert executor is not None
+        # A standalone reasoner request runs no denoiser or VAE; its text generation has no FLOP estimator, so the total
+        # is unavailable rather than an idle 0.0 (the prompt upsampler declares its text generation the same way).
+        record_uncounted_work("reasoner_text", "standalone reasoner text generation has no FLOP estimator")
         pipeline = _reasoner_pipeline(executor)
         if prompt is None:
             prompt = sample.prompt
         image, video = media
         if image is not None or video is not None:
             # legacy: packages/cosmos3/cosmos3/inference.py:_generate_reasoner_batch (one medium, no system prompt)
-            text = generate_reasoner_text(
-                pipeline,
-                [prompt],
-                max_new_tokens=sample.max_new_tokens,
-                images=None if image is None else [image],
-                videos=None if video is None else [video],
-                do_sample=sample.do_sample,
-                temperature=sample.temperature,
-                top_k=sample.top_k,
-                top_p=sample.top_p,
-                repetition_penalty=sample.repetition_penalty,
-                presence_penalty=sample.presence_penalty,
-                seed=sample.seed,
-            )[0]
+            with self._active_inference():
+                text = generate_reasoner_text(
+                    pipeline,
+                    [prompt],
+                    max_new_tokens=sample.max_new_tokens,
+                    images=None if image is None else [image],
+                    videos=None if video is None else [video],
+                    do_sample=sample.do_sample,
+                    temperature=sample.temperature,
+                    top_k=sample.top_k,
+                    top_p=sample.top_p,
+                    repetition_penalty=sample.repetition_penalty,
+                    presence_penalty=sample.presence_penalty,
+                    seed=sample.seed,
+                )[0]
             return self._reasoner_outputs(sample, text, guardrails=guardrails, writer=writer)
         prompt_ids = pipeline.tokenize_caption(prompt, system_prompt=sample.system_prompt)
         input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=executor.device)
@@ -1896,20 +2012,21 @@ class Inferencer:
         pad_token_id = getattr(pipeline.text_tokenizer, "pad_token_id", None)
         if pad_token_id is None:
             pad_token_id = eos_token_id
-        generated = pipeline.net.generate_reasoner_text(
-            input_ids=input_ids,
-            max_new_tokens=sample.max_new_tokens,
-            eos_token_id=int(eos_token_id) if eos_token_id is not None else None,
-            pad_token_id=int(pad_token_id) if pad_token_id is not None else None,
-            do_sample=sample.do_sample,
-            temperature=sample.temperature if sample.temperature is not None else 1.0,
-            top_k=sample.top_k,
-            top_p=sample.top_p,
-            repetition_penalty=sample.repetition_penalty,
-            presence_penalty=sample.presence_penalty,
-            seed=sample.seed,
-            return_only_new_tokens=True,
-        )
+        with self._active_inference():
+            generated = pipeline.net.generate_reasoner_text(
+                input_ids=input_ids,
+                max_new_tokens=sample.max_new_tokens,
+                eos_token_id=int(eos_token_id) if eos_token_id is not None else None,
+                pad_token_id=int(pad_token_id) if pad_token_id is not None else None,
+                do_sample=sample.do_sample,
+                temperature=sample.temperature if sample.temperature is not None else 1.0,
+                top_k=sample.top_k,
+                top_p=sample.top_p,
+                repetition_penalty=sample.repetition_penalty,
+                presence_penalty=sample.presence_penalty,
+                seed=sample.seed,
+                return_only_new_tokens=True,
+            )
         text = pipeline.text_tokenizer.decode(generated[0].tolist(), skip_special_tokens=True).strip() or prompt
         return self._reasoner_outputs(sample, text, guardrails=guardrails, writer=writer)
 
@@ -2030,11 +2147,15 @@ class Inferencer:
                 action_inputs.append(inputs)
                 if debug and saving and camera_inputs is None:
                     action_outputs.save_action_sample_data(inputs.batch, sample.output_dir, inputs.input_video_key)
-            elif joint_sensor_requests.joint_mode_name(sample) is not None and not is_causal_multiview_config(settings):
+            elif joint_sensor_requests.joint_mode_name(sample) is not None and (
+                not is_causal_multiview_config(settings) or sample.radar is not None
+            ):
                 # row 14 (retirement map item 3a): legacy inference.py:3999-4024 dispatches a bidirectional joint camera + range-sensor
                 # sample before the multiview path; its sampler loads the camera and sensor media itself (transfer.py
                 # generate_joint_cam_*_sample), so the batch carries only the sample's geometry and prompt here. The causal
                 # camera + LiDAR sample keeps the multiview arm below (T4d J4).
+                # Causal radar reuses these media/decoding owners and selects the
+                # stage-1 replay sampler in joint_sensor_transfer._generate.
                 joint_sensor_job = sample
                 width, height = sample.vision_size
                 num_frames = sample.num_frames
@@ -2505,6 +2626,7 @@ class Inferencer:
         self._benchmark_warmup = warmup
         executor = self.executor
         snapshot_config = getattr(getattr(executor, "snapshot", None), "config", None)
+        file_requests: list[OmniSampleOverrides] | None = None
         device = torch.device(self.device)
         if (max_model_len is None) == (max_num_seqs is None):
             raise ValueError(
@@ -2535,8 +2657,85 @@ class Inferencer:
             "ep_size": self.ep_size,
             "model_memory_bytes": _model_memory_bytes(self.checkpoint_path),
         }
-        setup = _setup_parallelism(**requested, world_size=world_size)
-        dp_shard_size, cp_size, cfgp_size = _resolve_parallelism(**requested, world_size=world_size, setup=setup)
+
+        @functools.cache
+        def requests_radar() -> bool:
+            nonlocal file_requests
+            if _resolved_batch is not None:
+                return any(sample.radar is not None for sample in _resolved_batch[0])
+            if requests is not None:
+                return any(_merge_sample_overrides(request, sample_overrides).requests_radar() for request in requests)
+            if file_requests is None:
+                file_requests = OmniSampleOverrides.from_files(input_paths, overrides=sample_overrides)
+            return any(request.requests_radar() for request in file_requests)
+
+        parallel_dims = getattr(getattr(executor, "pipeline", None), "parallel_dims", None)
+        if parallel_dims is not None and not self._executor_supplied:
+            requested.update(cp_size=parallel_dims.cp_size, cfgp_size=parallel_dims.cfgp_size)
+        setup, (dp_shard_size, cp_size, cfgp_size), provisional_error = _initial_parallelism(
+            requested, world_size, allow_serial_cfg=not self._executor_supplied
+        )
+        if world_size > 1 and not dist.is_initialized() and executor is None:
+            # A supplied executor was built inside its owner's process group (training_inferencer, resident callers).
+            _init_distributed()
+        with sync_distributed_errors(device):
+            # A provisional serial CFG mesh is valid only for a causal radar request. Read the manifest after
+            # initialization so a rank-local read failure reaches every rank before model loading.
+            if provisional_error is not None and not requests_radar():
+                raise provisional_error
+            snapshot = (
+                getattr(executor, "snapshot", None)
+                if executor is not None
+                else DiffusersSnapshot.from_pretrained(
+                    resolve_public_model(self.checkpoint_path),
+                    revision=self.revision,
+                    local_files_only=self.local_files_only,
+                )
+            )
+            # The run's metadata (the Auto caption task lives in the snapshot's root config, which the projected view
+            # omits) comes from the snapshot this run resolved -- a cold run has no executor to read it from yet.
+            snapshot_config = _snapshot_config_for_run(executor, snapshot, snapshot_config)
+            if snapshot is None and self._config_view is None:
+                raise ValueError(
+                    "An existing training executor uses generate/generate_batch, not standalone file requests."
+                )
+            if snapshot is not None:
+                view = self._with_causal_cache_setup(
+                    _request_view(
+                        snapshot, config_file, experiment=experiment, experiment_overrides=experiment_overrides
+                    )
+                )
+            else:
+                if config_file is not None or experiment or experiment_overrides:
+                    raise ValueError("A supplied config_view already selects the executor configuration.")
+                assert self._config_view is not None
+                view = self._config_view
+            self._active_view = view
+            model_config = view["model"]["config"]
+            if (
+                not self._executor_supplied
+                and multiview_ar_requests.is_causal_radar_config(model_config)
+                and not (skip_invalid_samples and cfgp_size > 1 and requested["cfgp_size"] > 1)
+                and requests_radar()
+            ):
+                if parallel_dims is not None and parallel_dims.cfgp_size > 1:
+                    raise ValueError(
+                        f"The loaded executor has cfgp_size={parallel_dims.cfgp_size}. "
+                        "Create a new Inferencer for causal radar with cfgp_size=1."
+                    )
+                radar_cfgp_size = multiview_ar_requests.causal_radar_cfgp_size(
+                    model_config, requested["cfgp_size"], use_torch_compile=self.use_torch_compile
+                )
+                if parallel_dims is None and radar_cfgp_size != requested["cfgp_size"] and provisional_error is None:
+                    requested["cfgp_size"] = radar_cfgp_size
+                    setup = _setup_parallelism(**requested, world_size=world_size)
+                    dp_shard_size, cp_size, cfgp_size = _resolve_parallelism(
+                        **requested, world_size=world_size, setup=setup
+                    )
+            elif provisional_error is not None:
+                raise provisional_error
+        if executor is None:
+            require_matching_inference_mesh((dp_shard_size, cp_size, cfgp_size, self.ep_size))
         # Callers from before ``auto`` existed (evaluation scripts, resident owners) still pass a bool.
         use_batched_cfg = coerce_batched_cfg_mode(use_batched_cfg)
         if cfgp_size > 1 and use_batched_cfg != "off":
@@ -2544,14 +2743,10 @@ class Inferencer:
             if use_batched_cfg == "on":
                 log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
             use_batched_cfg = "off"
-        if world_size > 1 and not dist.is_initialized() and executor is None:
-            # A supplied executor was built inside its owner's process group (training_inferencer, resident callers).
-            _init_distributed()
         log.info(
             f"Parallelism: dp_shard_size={dp_shard_size} cp_size={cp_size} cfgp_size={cfgp_size} "
             f"max_model_len={max_model_len} max_num_seqs={max_num_seqs} use_batched_cfg={use_batched_cfg}"
         )
-        parallel_dims = getattr(getattr(executor, "pipeline", None), "parallel_dims", None)
         replica_id, num_replicas, writer = self._replica_layout(
             rank=rank, world_size=world_size, cp_size=cp_size, cfgp_size=cfgp_size
         )
@@ -2591,36 +2786,8 @@ class Inferencer:
         # hands each such batch to the batched streaming receiver (streaming_transfer_dispatch); file requests only.
         stream_condition = _resolved_batch is None and setup_args.condition_stream_encode
         with sync_distributed_errors(device):
-            snapshot = (
-                getattr(executor, "snapshot", None)
-                if executor is not None
-                else DiffusersSnapshot.from_pretrained(
-                    resolve_public_model(self.checkpoint_path),
-                    revision=self.revision,
-                    local_files_only=self.local_files_only,
-                )
-            )
-            # The run's metadata (the Auto caption task lives in the snapshot's root config, which the projected view
-            # omits) comes from the snapshot this run resolved -- a cold run has no executor to read it from yet.
-            snapshot_config = _snapshot_config_for_run(executor, snapshot, snapshot_config)
-            if snapshot is None and self._config_view is None:
-                raise ValueError(
-                    "An existing training executor uses generate/generate_batch, not standalone file requests."
-                )
             if executor is None and dp_shard_size > 1 and snapshot is not None and snapshot.is_modelopt_fp8:
                 raise ValueError("ModelOpt FP8 checkpoints are not supported for DP sharded models.")
-            if snapshot is not None:
-                view = self._with_causal_cache_setup(
-                    _request_view(
-                        snapshot, config_file, experiment=experiment, experiment_overrides=experiment_overrides
-                    )
-                )
-            else:
-                if config_file is not None or experiment or experiment_overrides:
-                    raise ValueError("A supplied config_view already selects the executor configuration.")
-                assert self._config_view is not None
-                view = self._config_view
-            self._active_view = view
             # T4 block 2 (admission): a causal student is recognised here, where the released route refused the six-key
             # SF-DMD Transfer student (RF-032-4 D2; without the driver the refusal stays verbatim, D-T4-10). The D8 setup
             # contract (omni_requests.py:2769-2822) pins what the loader and the cache install read below -- CUDA graphs
@@ -2671,7 +2838,7 @@ class Inferencer:
                         input_paths,
                         output_dir,
                         view,
-                        sample_overrides,
+                        sample_overrides if file_requests is None else None,
                         skip_invalid_samples=skip_invalid_samples,
                         staging=staging,
                         write_receipts=False,
@@ -2681,7 +2848,11 @@ class Inferencer:
                         # inference.py:3999-4024); the causal student's LiDAR admission (T4d) above stays as it was
                         allow_joint_sensors=joint_sensor_codecs,
                         optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
-                        **({"requests": requests} if requests is not None else {}),
+                        **(
+                            {"requests": requests if file_requests is None else file_requests}
+                            if requests is not None or file_requests is not None
+                            else {}
+                        ),
                         snapshot_config=snapshot_config,
                     )
             if dist.is_initialized() and _resolved_batch is None:
@@ -2695,6 +2866,8 @@ class Inferencer:
             with sync_distributed_errors(device):
                 if _resolved_batch is not None:
                     samples, skipped = _resolved_batch[0], []
+                    if ar_setup is not None and any(sample.radar is not None for sample in samples):
+                        multiview_ar_requests.refuse_causal_radar_cfgp(ar_setup.cfgp_size)
                     validate_replica_sample_set(samples, num_replicas)
                     validate_batch(samples, settings, prompt_port)
                     batches = [samples]
@@ -2706,6 +2879,7 @@ class Inferencer:
                         write_receipts=False,
                         allow_autoregressive=student is not None,
                         snapshot_config=snapshot_config,
+                        causal_cfgp_size=ar_setup.cfgp_size if ar_setup is not None else 1,
                     )
 
                     # Both skipped requests and expanded samples own a receipt. Check the entire batch
@@ -2867,6 +3041,18 @@ class Inferencer:
                     f"see the sample_outputs.json receipts under '{output_dir}'."
                 )
             raise ValueError("No inference samples were selected.")
+        effective_dp_shard = getattr(parallel_dims, "dp_shard", dp_shard_size)
+        replica_size = getattr(parallel_dims, "cp_size", cp_size) * getattr(parallel_dims, "cfgp_size", cfgp_size)
+        if effective_dp_shard > replica_size and multiview_ar_requests.is_causal_radar_config(view["model"]["config"]):
+            # Radar replicas can execute different numbers of denoiser forwards (for example, with different guidance).
+            # A prepared batch can be replica-local, so synchronize the refusal before any rank enters sampling.
+            with sync_distributed_errors(device):
+                if any(sample.radar is not None for sample in samples):
+                    raise ValueError(
+                        "Causal radar requires FSDP shards within each replica. "
+                        f"The FSDP shard group has {effective_dp_shard} ranks and each replica has {replica_size}. "
+                        "Set dp_shard_size=1 or place all ranks in the FSDP shard group in one context-parallel replica."
+                    )
         if _resolved_batch is None:
             self._pad_batches(batches, samples, num_replicas)
         torch.backends.cudnn.deterministic = view["cudnn_deterministic"]
@@ -2944,7 +3130,27 @@ class Inferencer:
                 )
             )
 
+            standard_inference = not use_separate_pipeline_vision_decode_gpu and all(
+                _is_standard_inference(sample) for sample in batch
+            )
+            eager_inference = not (
+                self.use_torch_compile or self.use_cuda_graphs or use_vae_encode_compile or use_vae_decode_compile
+            )
+
+            def measurement(*, generation: bool) -> contextlib.AbstractContextManager[None]:
+                if self.inference_context is None or "warmup" in self._timer_context:
+                    return contextlib.nullcontext()
+                # Unsupported paths get one unqualified outer scope, never a
+                # mixture of a qualified subset and silently omitted work.
+                if generation != standard_inference:
+                    return contextlib.nullcontext()
+                assert executor is not None
+                return self.inference_context(torch.device(executor.device), standard_inference and eager_inference)
+
             def run_pass(save_outputs: bool, profiler_context: Any) -> list[SampleOutputs]:
+                assert executor is not None
+                # Each pass is its own FLOP-accounting interval: saving after one pass is not part of the next.
+                start_generation_pass()
                 results = []
                 saving = writer and not padding and save_outputs and (_resolved_batch is None or _save_prepared_outputs)
                 # The writers overwrite artifacts in place. Retire this batch's receipts before any
@@ -2955,7 +3161,7 @@ class Inferencer:
                             for sample in batch:
                                 assert sample.output_dir is not None
                                 (sample.output_dir / "sample_outputs.json").unlink(missing_ok=True)
-                with self._get_timer("OmniInference.generate_batch"), profiler_context:
+                with self._get_timer("OmniInference.generate_batch"), profiler_context, measurement(generation=False):
                     # legacy inference.py:4270-4273: --benchmark on a single autoregressive sample starts the interactive
                     # clock at the batch's start after one device barrier; causal multiview returned before it (never measured)
                     interactive_clock = None
@@ -2976,9 +3182,12 @@ class Inferencer:
                             _camera_trajectory_inputs(
                                 sample, settings, prompt_port, device=executor.device, dump=debug and saving
                             )
-                        output = lidar_transfer.generate_lidar_sample(
-                            sample, executor, seed=sample.seed if sample.seed is not None else _fallback_seed(sample)
-                        )
+                        with self._active_inference():
+                            output = lidar_transfer.generate_lidar_sample(
+                                sample,
+                                executor,
+                                seed=sample.seed if sample.seed is not None else _fallback_seed(sample),
+                            )
                         if saving:
                             result = lidar_transfer.save_lidar_sample(
                                 sample, output, getattr(executor, "pipeline", executor)
@@ -3086,16 +3295,17 @@ class Inferencer:
                                 raise ValueError("Prepared batches require one native prompt upsampling task.")
                             for index, (sample, task) in enumerate(zip(batch, tasks)):
                                 if task is not None and _resolved_batch is None and not raw_vision_batch:
-                                    model_caption_lists[index] = apply_native_prompt_upsampling(
-                                        _reasoner_pipeline(executor),
-                                        list(caption_lists[index]),
-                                        sample,
-                                        task=task,
-                                        height=heights[index],
-                                        width=widths[index],
-                                        num_frames=frames[index],
-                                        image=prepared_batch["upsampling_images"][index],
-                                    )
+                                    with self._active_inference():  # a model generation on the GPU, not preparation
+                                        model_caption_lists[index] = apply_native_prompt_upsampling(
+                                            _reasoner_pipeline(executor),
+                                            list(caption_lists[index]),
+                                            sample,
+                                            task=task,
+                                            height=heights[index],
+                                            width=widths[index],
+                                            num_frames=frames[index],
+                                            image=prepared_batch["upsampling_images"][index],
+                                        )
                             model_captions = [caption for captions in model_caption_lists for caption in captions]
                             extra = {}
                             has_multiview = any(entries is not None for entries in multiview_samples)
@@ -3146,7 +3356,11 @@ class Inferencer:
                             # RF-032-4 T3: a Transfer sample is a batch of its own (D5), generated chunk by chunk above the
                             # executor (legacy transfer.py:2158-2322). The loop runs on every rank, writer or not: chunk k's
                             # conditioning is chunk k-1's decode, and the original decodes on every rank (D-T3-2).
-                            if student is not None and batch[0].autoregressive:
+                            if (
+                                student is not None
+                                and batch[0].autoregressive
+                                and not any(job is not None for job in joint_sensor_jobs)
+                            ):
                                 # T4 block 2 (admission): the autoregressive sample is a batch of its own (max_num_seqs=1 under
                                 # the setup contract) and runs the Interactive driver (block 3) through ar_dispatch; nothing of
                                 # the bidirectional generate / save path below applies to it (legacy inference.py:4039-4049
@@ -3163,7 +3377,8 @@ class Inferencer:
                                     control=None if transfer_jobs[0] is None else transfer_jobs[0][0],
                                     seed=seeds[0],
                                     saving=saving,
-                                    timer=self._get_timer,
+                                    timer=self._get_benchmark_timer,
+                                    active=self._active_inference,
                                     debug=debug,
                                     conditioning_image=images[0],
                                     action=action_inputs[0] if action_inputs else None,
@@ -3214,20 +3429,49 @@ class Inferencer:
 
                                 joint_sample = joint_sensor_dispatch.joint_sensor_job(batch)
                                 assert joint_sample is not None
-                                joint_result = joint_sensor_dispatch.run_joint_sensor_sample(
-                                    joint_sample,
-                                    executor=executor,
-                                    seed=seeds[0],
-                                    saving=saving,
-                                    per_view_captions=multiview_entries.uses_per_view_captions(self._view()),
-                                    timer=self._get_timer,
-                                    video_guardrail=(
-                                        None
-                                        if guardrail_runners is None
-                                        else functools.partial(_run_video_guardrail, guardrail_runners)
-                                    ),
-                                    device=executor.device,
-                                )
+                                try:
+                                    joint_result = joint_sensor_dispatch.run_joint_sensor_sample(
+                                        joint_sample,
+                                        executor=executor,
+                                        seed=seeds[0],
+                                        saving=saving,
+                                        per_view_captions=multiview_entries.uses_per_view_captions(self._view()),
+                                        timer=self._get_timer,
+                                        text_guardrail=(
+                                            None
+                                            if guardrail_runners is None
+                                            else functools.partial(_run_text_guardrail, guardrail_runners)
+                                        ),
+                                        sync_errors=sync_distributed_errors,
+                                        video_guardrail=(
+                                            None
+                                            if guardrail_runners is None
+                                            else functools.partial(_run_video_guardrail, guardrail_runners)
+                                        ),
+                                        device=executor.device,
+                                    )
+                                except GuardrailBlockedError as error:
+                                    if (
+                                        joint_sample.radar is None
+                                        or error.stage != "text_guardrail"
+                                        or not is_causal_multiview_config(settings)
+                                    ):
+                                        raise
+                                    # This replica voted before sampling. Let the other replicas finish their own requests.
+                                    if not keep_going and not padding:
+                                        raise
+                                    if padding:
+                                        return results
+                                    message = f"Error generating sample '{joint_sample.name}': {error}"
+                                    joint_result = SampleOutputs(
+                                        args=joint_sample.model_dump(mode="json"),
+                                        status="error",
+                                        message=message,
+                                        stack_trace=traceback.format_exc(),
+                                        guardrail_rejection="text_guardrail",
+                                    )
+                                    if saving:
+                                        log.error(message)
                                 if joint_result is not None:
                                     results.append(joint_result)
                                     if saving:
@@ -3266,7 +3510,7 @@ class Inferencer:
                             chunk_output: multiview_chunking.MultiviewChunkOutput | None = None
 
                             def run_caption_chunk_loop() -> multiview_chunking.MultiviewChunkOutput:
-                                assert caption_chunk_job is not None
+                                assert caption_chunk_job is not None and executor is not None
                                 return multiview_chunking.generate_caption_chunks(
                                     executor.generate_latents,
                                     functools.partial(
@@ -3281,7 +3525,10 @@ class Inferencer:
                                 )
 
                             if loaded_here and (padding or not writer) and _resolved_batch is None:
-                                with self._get_timer("OmniMoTModel.generate_samples_from_batch"):
+                                with (
+                                    self._get_timer("OmniMoTModel.generate_samples_from_batch"),
+                                    measurement(generation=True),
+                                ):
                                     if raw_data is not None:
                                         latents, _ = action_outputs.split_generated(
                                             self._generate_supplied_batch(
@@ -3317,7 +3564,10 @@ class Inferencer:
                                             )
                             else:
                                 if raw_data is not None:
-                                    with self._get_timer("OmniMoTModel.generate_samples_from_batch"):
+                                    with (
+                                        self._get_timer("OmniMoTModel.generate_samples_from_batch"),
+                                        measurement(generation=True),
+                                    ):
                                         result = self._generate_supplied_batch(
                                             batch,
                                             raw_data,
@@ -3329,7 +3579,10 @@ class Inferencer:
                                     # legacy inference.py:3873-3880: the camera-major latent is decoded per camera and
                                     # assembled on the CPU (decode_multiview_latent_per_view); every sample of such a batch
                                     # is multiview (the singleton batches of batching.py).
-                                    with self._get_timer("OmniMoTModel.generate_samples_from_batch"):
+                                    with (
+                                        self._get_timer("OmniMoTModel.generate_samples_from_batch"),
+                                        measurement(generation=True),
+                                    ):
                                         if caption_chunk_job is not None:
                                             chunk_output = run_caption_chunk_loop()
                                             result = generated = [
@@ -3342,7 +3595,10 @@ class Inferencer:
                                             )
                                         actions = None
                                 else:
-                                    with self._get_timer("OmniMoTModel.generate_samples_from_batch"):
+                                    with (
+                                        self._get_timer("OmniMoTModel.generate_samples_from_batch"),
+                                        measurement(generation=True),
+                                    ):
                                         if transfer_job is not None:
                                             transfer_result = run_transfer_loop(self.generate)
                                             result: Any = [transfer_result.output_video]
@@ -3825,7 +4081,7 @@ class Inferencer:
         """
         if self.executor is not None:
             return
-        rank, world_size = _rank_world_size()
+        _, world_size = _rank_world_size()
         requested = {
             "checkpoint_path": self.checkpoint_path,
             "parallelism_preset": self.parallelism_preset,
@@ -3835,42 +4091,71 @@ class Inferencer:
             "ep_size": self.ep_size,
             "model_memory_bytes": _model_memory_bytes(self.checkpoint_path),
         }
-        setup = _setup_parallelism(**requested, world_size=world_size)
-        dp_shard_size, cp_size, cfgp_size = _resolve_parallelism(**requested, world_size=world_size, setup=setup)
+        # A resolved setup still carries the caller's original choice of automatic degrees.
+        auto_cfgp = self.cfgp_size == 0 or getattr(setup_args, "_auto_cfgp", False)
+        if auto_cfgp and self.cfgp_size > 1:
+            requested["cfgp_size"] = 0
+        setup, (dp_shard_size, cp_size, cfgp_size), provisional_error = _initial_parallelism(
+            requested, world_size, allow_serial_cfg=auto_cfgp
+        )
         if world_size > 1 and not dist.is_initialized():
             _init_distributed()
-        snapshot = DiffusersSnapshot.from_pretrained(
-            resolve_public_model(self.checkpoint_path),
-            revision=self.revision,
-            local_files_only=self.local_files_only,
-        )
-        view = self._with_causal_cache_setup(_request_view(snapshot, None))
-        self._active_view = view
-        student = self._student_for_view(view)
-        if student is not None:
-            ar_setup = self._pin_student_setup(
-                student,
-                cp_size=cp_size,
-                cfgp_size=cfgp_size,
-                diffusion_cache_enabled=setup_args.diffusion_cache,
+        with sync_distributed_errors(torch.device(self.device)):
+            requests_radar = getattr(setup_args.sample_overrides, "requests_radar", None)
+            radar_requested = requests_radar is not None and requests_radar()
+            snapshot = DiffusersSnapshot.from_pretrained(
+                resolve_public_model(self.checkpoint_path),
+                revision=self.revision,
+                local_files_only=self.local_files_only,
+            )
+            view = self._with_causal_cache_setup(_request_view(snapshot, None))
+            self._active_view = view
+            model_config = view["model"]["config"]
+            if (radar_requested or auto_cfgp) and multiview_ar_requests.is_causal_radar_config(model_config):
+                radar_cfgp_size = (
+                    multiview_ar_requests.causal_radar_cfgp_size(
+                        model_config, 0 if auto_cfgp else self.cfgp_size, use_torch_compile=self.use_torch_compile
+                    )
+                    if radar_requested
+                    else 1
+                )
+                if radar_cfgp_size != self.cfgp_size and provisional_error is None:
+                    requested["cfgp_size"] = radar_cfgp_size
+                    if getattr(setup_args, "_auto_cp", False):
+                        requested["cp_size"] = 0
+                    setup = _setup_parallelism(**requested, world_size=world_size)
+                    dp_shard_size, cp_size, cfgp_size = _resolve_parallelism(
+                        **requested, world_size=world_size, setup=setup
+                    )
+            elif provisional_error is not None:
+                raise provisional_error
+            student = self._student_for_view(view)
+            if student is not None:
+                ar_setup = self._pin_student_setup(
+                    student,
+                    cp_size=cp_size,
+                    cfgp_size=cfgp_size,
+                    diffusion_cache_enabled=setup_args.diffusion_cache,
+                    use_separate_pipeline_vision_decode_gpu=setup_args.use_separate_pipeline_vision_decode_gpu,
+                )
+                cp_size, cfgp_size = ar_setup.cp_size, ar_setup.cfgp_size
+            vision_codec = VisionCodecOptions(
+                use_vae_decode_compile=setup_args.use_vae_decode_compile,
+                use_vae_encode_compile=setup_args.use_vae_encode_compile,
+                use_taehv_super_decoder=setup_args.use_taehv_super_decoder,
                 use_separate_pipeline_vision_decode_gpu=setup_args.use_separate_pipeline_vision_decode_gpu,
             )
-            cp_size, cfgp_size = ar_setup.cp_size, ar_setup.cfgp_size
-        vision_codec = VisionCodecOptions(
-            use_vae_decode_compile=setup_args.use_vae_decode_compile,
-            use_vae_encode_compile=setup_args.use_vae_encode_compile,
-            use_taehv_super_decoder=setup_args.use_taehv_super_decoder,
-            use_separate_pipeline_vision_decode_gpu=setup_args.use_separate_pipeline_vision_decode_gpu,
-        )
-        vision_codec.validate()
+            vision_codec.validate()
+            codec_geometry = _codec_geometry(setup_args.sample_overrides, model_config["resolution"])
+        require_matching_inference_mesh((dp_shard_size, cp_size, cfgp_size, self.ep_size))
         self._load_executor(
             snapshot,
-            dtype=_inference_dtype(view["model"]["config"]),
+            dtype=_inference_dtype(model_config),
             dp_shard_size=dp_shard_size,
             setup_dp_shard_size=setup.dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
             vision_codec=vision_codec,
-            codec_geometry=_codec_geometry(setup_args.sample_overrides, view["model"]["config"]["resolution"]),
+            codec_geometry=codec_geometry,
             output_dir=setup_args.output_dir,
         )

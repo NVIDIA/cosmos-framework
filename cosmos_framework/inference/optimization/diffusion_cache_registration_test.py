@@ -123,9 +123,17 @@ def test_the_executor_registers_each_solver_step_before_its_forwards(
     events.clear()
     _run(executor, guidance=1.5, use_batched_cfg=True)
     assert events == _per_step(steps, ("batched_cfg",))
-    # (d) the FSDP padding calls stay unregistered: force one extra solver-aligned call and watch it arrive with
+    # (d) the alignment padding calls stay unregistered: force one padding call and watch it arrive with
     # no registration and no pathway (the cache bypasses it, omni_mot_model.py:4559).
+    # A one-rank stand-in for an aligned group: its agreements stay local, and it pads once.
     events.clear()
-    monkeypatch.setattr(sampling_batches.ShardGroup, "max", lambda self, value: value + 1)
+    alignment = sampling_batches.SamplingAlignment
+    monkeypatch.setattr(alignment, "of", classmethod(lambda cls, parallel_dims, device: cls(object(), device)))
+    monkeypatch.setattr(alignment, "request", lambda self, *flags, calls=1: tuple(bool(flag) for flag in flags))
+    monkeypatch.setattr(alignment, "all_allow", lambda self, *flags: tuple(bool(flag) for flag in flags))
+    monkeypatch.setattr(
+        alignment, "step", lambda self, needs_guidance, postprocess_forwards=0, refused=False: needs_guidance
+    )
+    monkeypatch.setattr(alignment, "pad", lambda self, velocity_call: velocity_call())
     _run(executor, guidance=1.0)
     assert events == _per_step(steps, ("cond",)) + [("denoise", None)]

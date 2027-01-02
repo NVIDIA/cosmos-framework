@@ -16,6 +16,7 @@ a job killed between one save landing and the next starting -- means killing a j
 import json
 import pickle
 import queue
+from collections.abc import Collection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,7 @@ import pytest
 import torch
 
 from cosmos_framework.checkpoint import dcp as dcp_module
+from cosmos_framework.contracts.state import CheckpointerPort
 
 
 @pytest.mark.L0
@@ -791,6 +793,10 @@ def test_checkpoint_overlap_restores_data_position_before_loading_weights(
     checkpointer.callbacks = None
     checkpointer.config_checkpoint = SimpleNamespace(strict_resume=True, dcp_load_dedup=False, load_ema_to_reg=False)
     source = SimpleNamespace(path=str(tmp_path), warm_start=False, backend_key=None) if resume else None
+    if resume:
+        (tmp_path / dcp_module.COMPLETION_MARKER).write_text(
+            json.dumps({"components": ["model", "optim", "scheduler", "trainer", "dataloader"], "world_size": 1})
+        )
     keys = {"model", "optim", "scheduler", "trainer", "dataloader"} if resume else set()
     monkeypatch.setattr(checkpointer, "keys_to_resume_during_load", lambda: (keys, source))
     monkeypatch.setattr(checkpointer, "_check_checkpoint_exists", lambda source: None)
@@ -834,6 +840,1456 @@ def test_checkpoint_overlap_restores_data_position_before_loading_weights(
     assert events == (
         ["cursor", "trainer", "prefetch:128", "model", "optim", "scheduler"] if resume else ["prefetch:0"]
     )
+
+
+class _ToyFilteredBlock(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj_moe_gen = torch.nn.Linear(8, 8, bias=False)
+        self.other_proj = torch.nn.Linear(8, 8, bias=False)
+        self.register_buffer("expert_bias", torch.zeros(4, dtype=torch.float32))
+
+
+class _ToyFilteredModel(torch.nn.Module):
+    """Minimal net (+ optional net_ema) module matching OmniMoTModel's state-dict prefix convention."""
+
+    def __init__(self, *, with_lora: bool, with_ema: bool, rank: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        from cosmos_framework.runtime.transforms.lora import (
+            init_lora_weights_post_materialization,
+            inject_lora_pre_fsdp,
+        )
+
+        self.net = _ToyFilteredBlock()
+        if with_lora:
+            inject_lora_pre_fsdp(self.net, lora_rank=rank, lora_alpha=alpha, lora_target_modules="q_proj_moe_gen")
+            init_lora_weights_post_materialization(self.net)
+        self.net_ema: _ToyFilteredBlock | None = None
+        if with_ema:
+            self.net_ema = _ToyFilteredBlock()
+            if with_lora:
+                inject_lora_pre_fsdp(
+                    self.net_ema, lora_rank=rank, lora_alpha=alpha, lora_target_modules="q_proj_moe_gen"
+                )
+                init_lora_weights_post_materialization(self.net_ema)
+            for p in self.net_ema.parameters():
+                p.requires_grad_(False)
+
+
+def _make_local_filtered_checkpointer(
+    save_root: Path,
+    *,
+    load_path: str,
+    model_save_key_filter: list[str],
+    load_ema_to_reg: bool = False,
+    keys_to_skip_loading: list[str] | None = None,
+    strict_resume: bool = True,
+    dcp_load_dedup: bool = False,
+    checkpointer_class: type[dcp_module.DistributedCheckpointer] = dcp_module.DistributedCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> dcp_module.DistributedCheckpointer:
+    from cosmos_framework.configs.core.config import CheckpointConfig, JobConfig
+
+    cfg_ckpt = CheckpointConfig(
+        load_path=load_path,
+        load_training_state=False,
+        load_ema_to_reg=load_ema_to_reg,
+        keys_to_skip_loading=list(keys_to_skip_loading or []),
+        model_save_key_filter=list(model_save_key_filter),
+        strict_resume=strict_resume,
+        dcp_load_dedup=dcp_load_dedup,
+        dcp_async_mode_enabled=False,
+    )
+    cfg_job = JobConfig(project="test", group="test", name="filtered")
+    monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
+    monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dcp_module.dist, "barrier", lambda: None)
+    checkpointer = checkpointer_class(cfg_ckpt, cfg_job, callbacks=None, disable_async=True)
+    checkpointer._local_dirname = str(save_root / "checkpoints")
+    Path(checkpointer.save_dirname).mkdir(parents=True, exist_ok=True)
+    return checkpointer
+
+
+def _save_base_dcp(base_dir: Path, *, reg_val: float, ema_val: float, bias_reg: float, bias_ema: float) -> None:
+    base = _ToyFilteredModel(with_lora=False, with_ema=True)
+    with torch.no_grad():
+        for p in base.net.parameters():
+            p.fill_(reg_val)
+        base.net.expert_bias.fill_(bias_reg)
+        assert base.net_ema is not None
+        for p in base.net_ema.parameters():
+            p.fill_(ema_val)
+        base.net_ema.expert_bias.fill_(bias_ema)
+    model_dir = base_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    dcp_module.dcp.save(
+        dcp_module.ModelWrapper(base).state_dict(),
+        storage_writer=dcp_module.FileSystemWriter(str(model_dir)),
+        no_dist=True,
+    )
+
+
+def _dummy_training_objects(model: torch.nn.Module) -> tuple[Any, Any, Any]:
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.SGD(trainable, lr=0.1)
+    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1)
+    scaler = SimpleNamespace(state_dict=lambda: {"scale": 1.0}, load_state_dict=lambda s: None)
+    return opt, sched, scaler
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+class TestModelSaveKeyFilter:
+    """Comprehensive L0 matrix for ``CheckpointConfig.model_save_key_filter``."""
+
+    def test_init_rejects_invalid_configs_and_unsupported_subclasses(self, tmp_path: Path) -> None:
+        from cosmos_framework.configs.core.config import CheckpointConfig, JobConfig
+
+        job = JobConfig(project="t", group="t", name="t")
+        with pytest.raises(ValueError, match="non-empty DCP checkpoint.load_path"):
+            dcp_module.DistributedCheckpointer(
+                CheckpointConfig(load_path="", model_save_key_filter=["lora_"]), job, disable_async=True
+            )
+        with pytest.raises(ValueError, match="legacy single-file checkpoint"):
+            dcp_module.DistributedCheckpointer(
+                CheckpointConfig(load_path="/tmp/base.pt", model_save_key_filter=["lora_"]), job, disable_async=True
+            )
+        with pytest.raises(ValueError, match="non-empty strings"):
+            dcp_module.DistributedCheckpointer(
+                CheckpointConfig(load_path=str(tmp_path), model_save_key_filter=[""]), job, disable_async=True
+            )
+
+        class CustomCheckpointer(dcp_module.DistributedCheckpointer):
+            def save(self, *args: Any, **kwargs: Any) -> None:
+                return None
+
+        with pytest.raises(ValueError, match="does not support checkpoint.model_save_key_filter"):
+            CustomCheckpointer(
+                CheckpointConfig(load_path=str(tmp_path), model_save_key_filter=["lora_"]), job, disable_async=True
+            )
+        with pytest.raises(ValueError, match="keys_not_to_resume"):
+            dcp_module.DistributedCheckpointer(
+                CheckpointConfig(
+                    load_path=str(tmp_path), model_save_key_filter=["lora_"], keys_not_to_resume=["model"]
+                ),
+                job,
+                disable_async=True,
+            )
+
+    def test_save_rejects_uncovered_trainable_parameters(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.1, ema_val=0.2, bias_reg=1.0, bias_ema=2.0)
+        model = _ToyFilteredModel(with_lora=True, with_ema=False)
+        model.net.other_proj.weight.requires_grad_(True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        ckpt = _make_local_filtered_checkpointer(
+            tmp_path / "run",
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="does not cover 1 trainable parameter"):
+            ckpt.save(model, opt, sched, scaler, iteration=10)
+
+    @pytest.mark.parametrize(
+        ("with_ema", "load_ema_to_reg", "dedup"),
+        [
+            (True, True, False),  # EMA module on + load_ema_to_reg=True (the usual adapter fine-tuning setup)
+            (False, True, False),  # EMA module off: load_ema_to_reg reads net_ema.* straight into net.*
+            (True, True, True),  # dcp_load_dedup=True
+        ],
+        ids=["ema_on_load_ema", "ema_off_direct_read", "ema_on_dedup"],
+    )
+    def test_filtered_save_and_resume_roundtrip_matches_uninterrupted_state(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        with_ema: bool,
+        load_ema_to_reg: bool,
+        dedup: bool,
+    ) -> None:
+        base_dir = tmp_path / "base" / "checkpoints" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.125, ema_val=0.5, bias_reg=1.0, bias_ema=2.25)
+
+        run_root = tmp_path / "run"
+        ckpt = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=load_ema_to_reg,
+            keys_to_skip_loading=["lora_"],
+            dcp_load_dedup=dedup,
+            monkeypatch=monkeypatch,
+        )
+        if dedup:
+            monkeypatch.setattr(dcp_module.dist, "broadcast", lambda *a, **k: None)
+            monkeypatch.setattr(dcp_module.dist, "broadcast_object_list", lambda *a, **k: None)
+
+        model = _ToyFilteredModel(with_lora=True, with_ema=with_ema, rank=4, alpha=8.0)
+        opt, sched, scaler = _dummy_training_objects(model)
+        assert ckpt.load(model, opt, sched, scaler) == 0
+
+        # Simulate LoRA + expert_bias + EMA updates while frozen base stays untouched.
+        with torch.no_grad():
+            model.net.q_proj_moe_gen.lora_A.weight.fill_(0.75)
+            model.net.q_proj_moe_gen.lora_B.weight.fill_(0.375)
+            model.net.expert_bias.fill_(3.5)
+            if model.net_ema is not None:
+                model.net_ema.q_proj_moe_gen.lora_A.weight.fill_(0.625)
+                model.net_ema.q_proj_moe_gen.lora_B.weight.fill_(0.25)
+                model.net_ema.expert_bias.fill_(3.0)
+
+        expected_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        ckpt.save(model, opt, sched, scaler, iteration=50)
+
+        iter_dir = run_root / "checkpoints" / "iter_000000050"
+        # Disk model DCP contains ONLY filtered keys (no frozen base weights).
+        saved_meta = dcp_module.FileSystemReader(str(iter_dir / "model")).read_metadata().state_dict_metadata
+        assert all("lora_" in k or "expert_bias" in k for k in saved_meta)
+        assert not any(k.endswith("other_proj.weight") or k.endswith("q_proj_moe_gen.weight") for k in saved_meta)
+
+        # Completion marker locks filter, base path, and LoRA metadata.
+        marker = json.loads((iter_dir / dcp_module.COMPLETION_MARKER).read_text())
+        assert marker["model_save_key_filter"] == ["lora_", "expert_bias"]
+        assert marker["base_checkpoint_path"] == str(base_dir)
+        assert marker["lora_metadata"]["rank"] == 4
+        assert marker["lora_metadata"]["alpha"] == 8.0
+        assert marker["lora_metadata"]["use_rslora"] is False
+
+        # Resume into a freshly scrambled model and assert key-by-key full state_dict equality.
+        resumed = _ToyFilteredModel(with_lora=True, with_ema=with_ema, rank=4, alpha=8.0)
+        with torch.no_grad():
+            for p in resumed.parameters():
+                p.fill_(-7.0)
+            for b in resumed.buffers():
+                b.fill_(-7.0)
+        resumed_opt, resumed_sched, resumed_scaler = _dummy_training_objects(resumed)
+        ckpt2 = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=load_ema_to_reg,
+            keys_to_skip_loading=["lora_"],
+            dcp_load_dedup=dedup,
+            monkeypatch=monkeypatch,
+        )
+        assert ckpt2.load(resumed, resumed_opt, resumed_sched, resumed_scaler) == 50
+        actual_state = resumed.state_dict()
+        assert set(actual_state) == set(expected_state)
+        for key in expected_state:
+            assert torch.equal(actual_state[key], expected_state[key]), f"mismatch at {key}"
+
+    def test_relative_donor_skips_survive_locked_base_replay(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        _save_base_dcp(tmp_path / "donor", reg_val=0.125, ema_val=0.5, bias_reg=1.0, bias_ema=2.25)
+
+        def make_loader() -> CheckpointerPort:
+            loader = _make_local_filtered_checkpointer(
+                tmp_path / "run",
+                load_path="donor",
+                model_save_key_filter=["lora_", "expert_bias"],
+                keys_to_skip_loading=["lora_", "expert_bias"],
+                monkeypatch=monkeypatch,
+            )
+            loader.skip_keys_from_checkpoint = "donor"
+            return loader
+
+        # The donor has four bias entries. Only the filtered checkpoint can restore the resized buffer.
+        model = _ToyFilteredModel(with_lora=True, with_ema=False)
+        model.net.expert_bias = torch.full((8,), 3.5)  # [8]
+        training = _dummy_training_objects(model)
+        loader = make_loader()
+        assert loader.load(model, *training) == 0
+        loader.save(model, *training, iteration=50)
+
+        resumed = _ToyFilteredModel(with_lora=True, with_ema=False)
+        resumed.net.expert_bias = torch.zeros(8)  # [8]
+        assert make_loader().load(resumed, *_dummy_training_objects(resumed)) == 50
+        torch.testing.assert_close(resumed.net.expert_bias, model.net.expert_bias)
+
+    def test_bucket_relative_s3_donor_skips_optimizer_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bucket-relative S3 donor paths match _resolve_warm_start_path() in _keys_to_skip_for_source."""
+        from torch.distributed.checkpoint.filesystem import FileSystemReader
+        from torch.distributed.checkpoint.state_dict_saver import save
+
+        from cosmos_framework.configs.core.config import (
+            CheckpointConfig,
+            JobConfig,
+            ObjectStoreConfig,
+        )
+        from cosmos_framework.trainer.optimization.optimizer_factory import OptimizersContainer
+
+        rel_donor = "exp/donor/checkpoints/iter_000000010"
+        s3_donor = f"s3://example-bucket/{rel_donor}"
+        rel_checkpoints_donor = "exp/donor/checkpoints"
+        s3_checkpoints_donor = f"s3://example-bucket/{rel_checkpoints_donor}"
+        existing_s3_paths = {s3_donor, s3_checkpoints_donor}
+
+        monkeypatch.setattr(dcp_module.dist, "barrier", lambda: None)
+        monkeypatch.setattr(dcp_module.easy_io, "set_s3_backend", lambda **_kwargs: None)
+        monkeypatch.setattr(dcp_module.easy_io, "exists", lambda path, **_kwargs: path in existing_s3_paths)
+
+        def build() -> tuple[Any, OptimizersContainer]:
+            model: Any = torch.nn.ModuleDict()
+            net: Any = torch.nn.Module()
+            net.router_moe_gen = torch.nn.Linear(2, 1, bias=False)
+            model["net"] = net
+            opt = OptimizersContainer(model, "adamw", keys_to_select=["moe_gen"], lr=1e-4, fused=True)
+            return model, opt
+
+        donor_dir = tmp_path / "donor"
+        donor_model, donor_opt = build()
+        save(dcp_module.ModelWrapper(donor_model).state_dict(), checkpoint_id=donor_dir / "model")
+        donor_opt.state_dict()
+        for state in donor_opt.optimizers[0].state.values():
+            state["exp_avg"].fill_(0.5)
+            state["exp_avg_sq"].fill_(0.25)
+            state["step"].fill_(10)
+        save(donor_opt.state_dict(), checkpoint_id=donor_dir / "optim")
+
+        def run_load(skip_donor: str, *, load_path: str = rel_donor, expected_resolved: str = s3_donor) -> float:
+            config = CheckpointConfig(
+                load_path=load_path,
+                load_training_state=True,
+                keys_to_skip_loading=["state.net.router_moe_gen"],
+                load_from_object_store=ObjectStoreConfig(enabled=True, bucket="example-bucket"),
+            )
+            loader = dcp_module.DistributedCheckpointer(config, JobConfig(), skip_keys_from_checkpoint=skip_donor)
+            resolved = loader._resolve_warm_start_path()
+            assert resolved == expected_resolved
+            source = dcp_module.CheckpointLoadSource(
+                path=resolved,
+                backend_key=loader.load_s3_backend_key,
+                object_store=config.load_from_object_store,
+                warm_start=True,
+            )
+            monkeypatch.setattr(loader, "keys_to_resume_during_load", lambda: ({"model", "optim"}, source))
+            monkeypatch.setattr(
+                loader,
+                "get_storage_reader",
+                lambda ckpt_path, _src: FileSystemReader(str(donor_dir / Path(ckpt_path).name)),
+            )
+            model, opt = build()
+            loader.load(model, opt)
+            param_state = opt.optimizers[0].state.get(model.net.router_moe_gen.weight)
+            if not param_state:
+                return 0.0
+            return float(param_state["exp_avg"].abs().max().item())
+
+        # Matching bucket-relative donor, matching job root, and matching s3:// URI all skip router exp_avg.
+        assert run_load(rel_donor) == 0.0
+        assert run_load("exp/donor") == 0.0
+        assert run_load(s3_donor) == 0.0
+        # Exact canonical match must still work for a standalone S3 checkpoint path ending in /checkpoints.
+        assert (
+            run_load(rel_checkpoints_donor, load_path=rel_checkpoints_donor, expected_resolved=s3_checkpoints_donor)
+            == 0.0
+        )
+        assert (
+            run_load(s3_checkpoints_donor, load_path=s3_checkpoints_donor, expected_resolved=s3_checkpoints_donor)
+            == 0.0
+        )
+        # A different bucket-relative donor or different bucket restores the saved moment instead.
+        assert run_load("exp/other/checkpoints/iter_000000010") == 0.5
+        assert run_load(f"s3://my-bucket/{rel_donor}") == 0.5
+
+    def test_locked_base_path_ignores_later_base_latest_pointer_advance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base_job = tmp_path / "base_job"
+        base_100 = base_job / "checkpoints" / "iter_000000100"
+        base_200 = base_job / "checkpoints" / "iter_000000200"
+        _save_base_dcp(base_100, reg_val=0.1, ema_val=0.25, bias_reg=1.0, bias_ema=2.0)
+        _save_base_dcp(base_200, reg_val=0.9, ema_val=0.95, bias_reg=9.0, bias_ema=9.5)
+        (base_job / "checkpoints" / "latest_checkpoint.txt").write_text("iter_000000100\n")
+
+        run_root = tmp_path / "run"
+        ckpt = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_job),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        assert ckpt.load(model, opt, sched, scaler) == 0
+        with torch.no_grad():
+            model.net.q_proj_moe_gen.lora_B.weight.fill_(0.5)
+        ckpt.save(model, opt, sched, scaler, iteration=20)
+
+        # Base job advances latest_checkpoint.txt while our adapter job restarts.
+        (base_job / "checkpoints" / "latest_checkpoint.txt").write_text("iter_000000200\n")
+
+        resumed = _ToyFilteredModel(with_lora=True, with_ema=True)
+        r_opt, r_sched, r_scaler = _dummy_training_objects(resumed)
+        ckpt2 = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_job),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        assert ckpt2.load(resumed, r_opt, r_sched, r_scaler) == 20
+        # Still restored locked base_100 (0.25), NOT drifted base_200 (0.95).
+        assert torch.allclose(resumed.net.other_proj.weight, torch.full_like(resumed.net.other_proj.weight, 0.25))
+
+    def test_marker_filter_mismatch_rejected_even_with_strict_resume_false(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.1, ema_val=0.2, bias_reg=1.0, bias_ema=2.0)
+        run_root = tmp_path / "run"
+        ckpt = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        ckpt.load(model, opt, sched, scaler)
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+
+        # Drop filter on resume with strict_resume=False -> must still fail loudly.
+        ckpt_no_filter = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=[],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="was saved with model_save_key_filter"):
+            ckpt_no_filter.load(model, opt, sched, scaler)
+
+    def test_filter_enabled_over_full_checkpoint_rejected_and_marker_without_filter_record_warns_and_locks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.1, ema_val=0.4, bias_reg=1.0, bias_ema=2.0)
+
+        # Case 1: full checkpoint saved without filter, then filter enabled mid-run -> reject.
+        full_run = tmp_path / "full_run"
+        ckpt_full = _make_local_filtered_checkpointer(
+            full_run,
+            load_path=str(base_dir),
+            model_save_key_filter=[],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        ckpt_full.load(model, opt, sched, scaler)
+        ckpt_full.save(model, opt, sched, scaler, iteration=10)
+
+        ckpt_enable_filter = _make_local_filtered_checkpointer(
+            full_run,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="non-filtered model keys"):
+            ckpt_enable_filter.load(model, opt, sched, scaler)
+
+        # Case 2: a checkpoint that holds only filtered keys but whose marker has no filter record -> warn,
+        # restore the base, record filter and base at the next save.
+        unrecorded_run = tmp_path / "unrecorded_run"
+        ckpt_unrecorded = _make_local_filtered_checkpointer(
+            unrecorded_run,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        ckpt_unrecorded.load(model, opt, sched, scaler)
+        with torch.no_grad():
+            model.net.q_proj_moe_gen.lora_B.weight.fill_(0.875)
+        ckpt_unrecorded.save(model, opt, sched, scaler, iteration=10)
+        marker_path = unrecorded_run / "checkpoints" / "iter_000000010" / dcp_module.COMPLETION_MARKER
+        marker_path.write_text(json.dumps({"components": ["model", "optim", "scheduler", "trainer"], "world_size": 1}))
+
+        resumed = _ToyFilteredModel(with_lora=True, with_ema=True)
+        r_opt, r_sched, r_scaler = _dummy_training_objects(resumed)
+        ckpt_unrecorded_resume = _make_local_filtered_checkpointer(
+            unrecorded_run,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        assert ckpt_unrecorded_resume.load(resumed, r_opt, r_sched, r_scaler) == 10
+        assert torch.allclose(resumed.net.other_proj.weight, torch.full_like(resumed.net.other_proj.weight, 0.4))
+        assert torch.allclose(
+            resumed.net.q_proj_moe_gen.lora_B.weight,
+            torch.full_like(resumed.net.q_proj_moe_gen.lora_B.weight, 0.875),
+        )
+        ckpt_unrecorded_resume.save(resumed, r_opt, r_sched, r_scaler, iteration=20)
+        new_marker = json.loads(
+            (unrecorded_run / "checkpoints" / "iter_000000020" / dcp_module.COMPLETION_MARKER).read_text()
+        )
+        assert new_marker["model_save_key_filter"] == ["lora_", "expert_bias"]
+        assert new_marker["base_checkpoint_path"] == str(base_dir)
+
+    def test_fallback_to_earlier_filtered_checkpoint_when_latest_damaged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.1, ema_val=0.3, bias_reg=1.0, bias_ema=2.0)
+        run_root = tmp_path / "run"
+        ckpt = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        ckpt.load(model, opt, sched, scaler)
+        with torch.no_grad():
+            model.net.q_proj_moe_gen.lora_B.weight.fill_(0.25)
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+        with torch.no_grad():
+            model.net.q_proj_moe_gen.lora_B.weight.fill_(0.75)
+        ckpt.save(model, opt, sched, scaler, iteration=20)
+        # Corrupt latest checkpoint with a dangling saving marker.
+        (run_root / "checkpoints" / "iter_000000020" / dcp_module.SAVING_MARKER).write_text("{}")
+
+        resumed = _ToyFilteredModel(with_lora=True, with_ema=True)
+        r_opt, r_sched, r_scaler = _dummy_training_objects(resumed)
+        ckpt2 = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        assert ckpt2.load(resumed, r_opt, r_sched, r_scaler) == 10
+        assert torch.allclose(
+            resumed.net.q_proj_moe_gen.lora_B.weight,
+            torch.full_like(resumed.net.q_proj_moe_gen.lora_B.weight, 0.25),
+        )
+
+    @pytest.mark.parametrize(
+        "new_job_filter", [[], ["lora_", "expert_bias"]], ids=["new_job_without_filter", "new_job_with_filter"]
+    )
+    def test_warm_start_from_filtered_checkpoint_rejected_even_with_strict_resume_false(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_job_filter: list[str]
+    ) -> None:
+        """A new job whose ``load_path`` is another job's filtered checkpoint must not start: with
+        ``strict_resume=False`` the partial load would otherwise leave the base weights uninitialized silently."""
+        base_dir = tmp_path / "base" / "checkpoints" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.125, ema_val=0.5, bias_reg=1.0, bias_ema=2.25)
+        adapter_run = tmp_path / "adapter_run"
+        ckpt = _make_local_filtered_checkpointer(
+            adapter_run,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        assert ckpt.load(model, opt, sched, scaler) == 0
+        with torch.no_grad():
+            model.net.q_proj_moe_gen.lora_B.weight.fill_(0.375)
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+        filtered_iter = adapter_run / "checkpoints" / "iter_000000010"
+
+        new_model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        with torch.no_grad():
+            for parameter in new_model.parameters():
+                parameter.fill_(-7.0)
+        n_opt, n_sched, n_scaler = _dummy_training_objects(new_model)
+        new_job = _make_local_filtered_checkpointer(
+            tmp_path / "new_run",
+            load_path=str(filtered_iter),
+            model_save_key_filter=new_job_filter,
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="cannot initialize a model on its own") as raised:
+            new_job.load(new_model, n_opt, n_sched, n_scaler)
+        assert str(base_dir) in str(raised.value)  # the message names the full base to warm-start from
+        # Nothing was loaded before the refusal.
+        assert torch.all(new_model.net.q_proj_moe_gen.lora_B.weight == -7.0)
+
+    def test_warm_start_from_full_checkpoint_with_completion_marker_is_accepted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The refusal above reads the source's completion marker; a marker without a filter record changes
+        nothing for an ordinary warm start."""
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.125, ema_val=0.5, bias_reg=1.0, bias_ema=2.25)
+        full_run = tmp_path / "full_run"
+        ckpt = _make_local_filtered_checkpointer(
+            full_run, load_path=str(base_dir), model_save_key_filter=[], monkeypatch=monkeypatch
+        )
+        model = _ToyFilteredModel(with_lora=False, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        assert ckpt.load(model, opt, sched, scaler) == 0
+        with torch.no_grad():
+            model.net.other_proj.weight.fill_(0.75)
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+        full_iter = full_run / "checkpoints" / "iter_000000010"
+        assert "model_save_key_filter" not in json.loads((full_iter / dcp_module.COMPLETION_MARKER).read_text())
+
+        new_model = _ToyFilteredModel(with_lora=False, with_ema=True)
+        n_opt, n_sched, n_scaler = _dummy_training_objects(new_model)
+        new_job = _make_local_filtered_checkpointer(
+            tmp_path / "new_run", load_path=str(full_iter), model_save_key_filter=[], monkeypatch=monkeypatch
+        )
+        assert new_job.load(new_model, n_opt, n_sched, n_scaler) == 0
+        assert torch.all(new_model.net.other_proj.weight == 0.75)
+
+    def test_unfiltered_sync_save_calls_the_worker_without_completion_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a filter the synchronous save calls ``save_state_dict_worker`` with the arguments it always
+        used, so a subclass that overrides the worker without the ``completion_metadata`` keyword still saves."""
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.1, ema_val=0.2, bias_reg=1.0, bias_ema=2.0)
+        worker_calls: list[str] = []
+
+        class WorkerOverride(dcp_module.DistributedCheckpointer):
+            def save_state_dict_worker(
+                self,
+                to_save_dict: dict[str, tuple[Any, str]],
+                checkpoint_file: str,
+                *,
+                update_latest: bool = True,
+                pickled_keys: Collection[str] = ("dataloader",),
+            ) -> None:
+                worker_calls.append(checkpoint_file)
+                super().save_state_dict_worker(
+                    to_save_dict, checkpoint_file, update_latest=update_latest, pickled_keys=pickled_keys
+                )
+
+        ckpt = _make_local_filtered_checkpointer(
+            tmp_path / "run",
+            load_path=str(base_dir),
+            model_save_key_filter=[],
+            checkpointer_class=WorkerOverride,
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=False, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        assert ckpt.load(model, opt, sched, scaler) == 0
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+
+        assert worker_calls == ["iter_000000010"]
+        iter_dir = tmp_path / "run" / "checkpoints" / "iter_000000010"
+        marker = json.loads((iter_dir / dcp_module.COMPLETION_MARKER).read_text())
+        assert set(marker) == {"components", "world_size"}
+        saved_keys = dcp_module.FileSystemReader(str(iter_dir / "model")).read_metadata().state_dict_metadata
+        assert set(saved_keys) == set(dcp_module.ModelWrapper(model).state_dict())
+
+    def test_async_enqueue_and_worker_preserve_filtered_completion_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        sent: list[Any] = []
+        checkpointer.mp_queue_send = SimpleNamespace(put_nowait=sent.append)
+        checkpointer._component_save_hints = None
+        meta = {
+            "model_save_key_filter": ["lora_", "expert_bias"],
+            "base_checkpoint_path": "/base/iter_000000100",
+            "lora_metadata": {"rank": 16, "alpha": 32.0, "use_rslora": False},
+        }
+        staged = {"model": ({}, str(tmp_path / "iter_000000030" / "model")), "trainer": ({"iteration": 30}, "t")}
+        checkpointer._pending_completion_metadata = meta
+        checkpointer._enqueue_save(staged, "iter_000000030")
+        assert len(sent) == 1 and isinstance(sent[0], dcp_module.ComponentSaveJob)
+        resolved = dcp_module._resolve_save_job(sent[0])
+        assert resolved[2] == 30 and resolved[3] is True
+        assert sent[0].completion_metadata == meta
+
+        # Verify save_state_dict_worker writes completion_metadata into COMPLETION_MARKER. The hand-over through the
+        # background writer loop, for pinned-memory and SSD staging, is covered by the next test.
+        monkeypatch.setattr(dcp_module.dcp, "save", lambda *a, **k: None)
+        monkeypatch.setattr(checkpointer, "get_storage_writer", lambda path: None)
+        monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
+        monkeypatch.setattr(checkpointer, "_write_latest_checkpoint_file", lambda name: None)
+        (tmp_path / "iter_000000030").mkdir()
+        checkpointer.save_state_dict_worker(
+            staged,
+            "iter_000000030",
+            update_latest=resolved[3],
+            pickled_keys=resolved[4],
+            completion_metadata=sent[0].completion_metadata,
+        )
+        marker = json.loads((tmp_path / "iter_000000030" / dcp_module.COMPLETION_MARKER).read_text())
+        assert marker["model_save_key_filter"] == ["lora_", "expert_bias"]
+        assert marker["base_checkpoint_path"] == "/base/iter_000000100"
+        assert marker["lora_metadata"]["alpha"] == 32.0
+
+    @pytest.mark.parametrize("use_ssd", [False, True], ids=["pinned_memory", "ssd_staging"])
+    def test_background_writer_loop_hands_completion_metadata_to_the_worker(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_ssd: bool
+    ) -> None:
+        """``_enqueue_save`` -> queue -> ``save_checkpoint_in_background`` -> ``save_state_dict_worker``: the path an
+        asynchronous filtered save takes, for both staging modes."""
+        meta = {
+            "model_save_key_filter": ["lora_", "expert_bias"],
+            "base_checkpoint_path": "/base/iter_000000100",
+            "lora_metadata": {"rank": 16, "alpha": 32.0, "use_rslora": False},
+        }
+        receiver: Any = queue.Queue()
+        sender: Any = queue.Queue()
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        checkpointer.mp_queue_send = SimpleNamespace(put_nowait=receiver.put)
+        checkpointer._component_save_hints = None
+        checkpointer._pending_completion_metadata = meta
+        state = {
+            "model": ({"weight": torch.arange(8)}, "unused/model"),  # [8]
+            "trainer": ({"iteration": 30}, "unused/trainer"),
+        }
+        stager = dcp_module.SSDStager(tmp_path / "staging", 0, 4096) if use_ssd else None
+        seen: dict[str, Any] = {}
+
+        def write(staged: dict[str, Any], checkpoint_path: str, **kwargs: Any) -> None:
+            seen.update(kwargs, checkpoint_path=checkpoint_path, components=sorted(staged))
+
+        handler = SimpleNamespace(mapped_snapshot=None, ssd_snapshot=None, save_state_dict_worker=write)
+        try:
+            checkpointer._enqueue_save(stager.stage(state) if stager is not None else state, "iter_000000030")
+            receiver.put(dcp_module.Terminate())
+            monkeypatch.setenv("LOCAL_RANK", "0")
+            monkeypatch.setenv("RANK", "0")
+            monkeypatch.setenv("WORLD_SIZE", "1")
+            monkeypatch.setattr(torch.cuda, "set_device", lambda *_: None)
+            monkeypatch.setattr(dcp_module, "build_background_store", lambda *_: None)
+            monkeypatch.setattr(dcp_module.dist, "init_process_group", lambda **_: None)
+            monkeypatch.setattr(dcp_module.dist, "destroy_process_group", lambda: None)
+            monkeypatch.setattr(dcp_module, "DistributedCheckpointer", lambda **_: handler)
+            config: Any = SimpleNamespace()
+            dcp_module.save_checkpoint_in_background(receiver, sender, config, config, None, 0)
+            result = sender.get_nowait()
+        finally:
+            if stager is not None:
+                stager.close()
+        assert result.succeeded and result.iteration == 30
+        assert seen["completion_metadata"] == meta
+        assert seen["update_latest"] is True and tuple(seen["pickled_keys"]) == ("dataloader",)
+        assert seen["checkpoint_path"] == "iter_000000030" and seen["components"] == ["model", "trainer"]
+
+    def test_filtered_resume_validates_lora_metadata_base_ema_save_without_load_and_kv_pairs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.125, ema_val=0.5, bias_reg=1.0, bias_ema=2.25)
+        run_root = tmp_path / "run"
+
+        # 1. Filtered save without a prior base load must fail loudly rather than synthesizing an unloaded base.
+        model_no_load = _ToyFilteredModel(with_lora=True, with_ema=True, rank=4, alpha=8.0)
+        opt_nl, sched_nl, scaler_nl = _dummy_training_objects(model_no_load)
+        ckpt_nl = _make_local_filtered_checkpointer(
+            tmp_path / "unloaded_run",
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(RuntimeError, match="requires load\\(\\) to restore the frozen base"):
+            ckpt_nl.save(model_no_load, opt_nl, sched_nl, scaler_nl, iteration=5)
+
+        # 2. Save a valid filtered checkpoint with alpha=8 and base_load_ema_to_reg=True.
+        ckpt = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        model = _ToyFilteredModel(with_lora=True, with_ema=True, rank=4, alpha=8.0)
+        opt, sched, scaler = _dummy_training_objects(model)
+        assert ckpt.load(model, opt, sched, scaler) == 0
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+        marker = json.loads((run_root / "checkpoints" / "iter_000000010" / dcp_module.COMPLETION_MARKER).read_text())
+        assert marker["base_load_ema_to_reg"] is True
+
+        # 3. Resuming with a changed lora_alpha must be rejected before restoring weights.
+        wrong_alpha = _ToyFilteredModel(with_lora=True, with_ema=True, rank=4, alpha=64.0)
+        wa_opt, wa_sched, wa_scaler = _dummy_training_objects(wrong_alpha)
+        ckpt_wa = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="LoRA alpha mismatch"):
+            ckpt_wa.load(wrong_alpha, wa_opt, wa_sched, wa_scaler)
+
+        # 4. Resuming with a different base load_ema_to_reg namespace must be rejected.
+        same_alpha = _ToyFilteredModel(with_lora=True, with_ema=True, rank=4, alpha=8.0)
+        sa_opt, sa_sched, sa_scaler = _dummy_training_objects(same_alpha)
+        ckpt_wrong_ema = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="base_load_ema_to_reg"):
+            ckpt_wrong_ema.load(same_alpha, sa_opt, sa_sched, sa_scaler)
+
+        # 5. Path traversal & subjob nesting under job roots are rejected; skip-vs-filter & KV pairs validated.
+        assert dcp_module._base_path_matches_configured_load_path("/base/../other/iter_2", "/base", None) is False
+        assert (
+            dcp_module._base_path_matches_configured_load_path(
+                "s3://bucket/job/subjob/checkpoints/iter_1", "job", "bucket"
+            )
+            is False
+        )
+        assert (
+            dcp_module._base_path_matches_configured_load_path("s3://bucket/job/checkpoints/iter_1", "job", "bucket")
+            is True
+        )
+        with pytest.raises(ValueError, match="skips 1 model key\\(s\\) outside"):
+            dcp_module._validate_skip_keys_covered_by_filter(
+                ["net.other_proj.weight", "net.q_proj_moe_gen.lora_A.weight"],
+                ["other_proj"],
+                ["lora_"],
+            )
+        # Direct EMA-to-reg skip pattern targeting net_ema.other_proj.weight must also be caught.
+        with pytest.raises(ValueError, match="skips 1 model key\\(s\\) outside"):
+            dcp_module._validate_skip_keys_covered_by_filter(
+                ["net.other_proj.weight", "net.q_proj_moe_gen.lora_A.weight"],
+                ["net_ema.other_proj.weight"],
+                ["lora_"],
+                read_ema_into_reg=True,
+            )
+        # Mapping/dict filter is rejected rather than iterating its keys.
+        with pytest.raises(ValueError, match="must be a sequence of strings"):
+            dcp_module._validate_model_save_key_filter({"lora_": True})
+        full_kv = [
+            "net.k_proj_moe_gen.weight",
+            "net.k_proj_moe_gen.delta_a.weight",
+            "net.k_proj_moe_gen.delta_b.weight",
+            "net.k_proj_moe_gen.lora_A.weight",
+        ]
+        with pytest.raises(ValueError, match="only one complementary K/V factor"):
+            dcp_module._validate_filtered_kv_factor_pairs(
+                full_kv,
+                ["net.k_proj_moe_gen.delta_a.weight", "net.k_proj_moe_gen.lora_A.weight"],
+            )
+        dcp_module._validate_filtered_kv_factor_pairs(full_kv, ["net.k_proj_moe_gen.lora_A.weight"])
+
+        # 6. Rank-0 broadcast serializes non-pickleable exceptions as primitive strings (R2-1).
+        import pickle
+        import threading
+
+        class _UnpickleableError(OSError):
+            def __init__(self) -> None:
+                super().__init__("transient s3 lock failure")
+                self.lock = threading.Lock()
+
+        sent_payloads: list[Any] = []
+
+        def _fake_bcast(obj_list: list[Any], src: int = 0) -> None:
+            sent_payloads.append(pickle.loads(pickle.dumps(obj_list)))
+
+        monkeypatch.setattr(dcp_module.dist, "is_available", lambda: True)
+        monkeypatch.setattr(dcp_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dcp_module.dist, "get_world_size", lambda: 2)
+        monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dcp_module.dist, "broadcast_object_list", _fake_bcast)
+        with pytest.raises(RuntimeError, match="_UnpickleableError: transient s3 lock failure"):
+            dcp_module.DistributedCheckpointer._run_rank0_and_broadcast(
+                lambda: (_ for _ in ()).throw(_UnpickleableError())
+            )
+        assert len(sent_payloads) == 1
+
+    def test_filtered_mode_requires_complete_frozen_base_and_rejects_legacy_adapter_on_full_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Filtered warm start/resume requires every omitted frozen key even with strict_resume=False;
+        legacy metadata-free adapter-only checkpoints are also rejected on full-model load paths
+        (both warm start and drop-filter same-job resume), while ordinary permissive warm starts stay allowed."""
+        # 1. Incomplete base missing net.other_proj.weight is rejected under strict_resume=False in filtered mode.
+        incomplete_base = tmp_path / "incomplete_base" / "iter_000000100"
+        base_model = _ToyFilteredModel(with_lora=False, with_ema=True)
+        with torch.no_grad():
+            for p in base_model.net.parameters():
+                p.fill_(0.33)
+            for p in base_model.net_ema.parameters():
+                p.fill_(0.33)
+        partial_sd = {
+            k: v for k, v in dcp_module.ModelWrapper(base_model).state_dict().items() if "other_proj" not in k
+        }
+        dcp_module.dcp.save(
+            partial_sd, storage_writer=dcp_module.FileSystemWriter(str(incomplete_base / "model")), no_dist=True
+        )
+
+        ckpt_filtered = _make_local_filtered_checkpointer(
+            tmp_path / "filtered_run",
+            load_path=str(incomplete_base),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=["lora_"],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        m_filt = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt_f, sched_f, scaler_f = _dummy_training_objects(m_filt)
+        with pytest.raises(ValueError, match="missing .* frozen model key"):
+            ckpt_filtered.load(m_filt, opt_f, sched_f, scaler_f)
+
+        # 2. Ordinary permissive full-model warm start (no filter, strict_resume=False) still succeeds.
+        ckpt_permissive = _make_local_filtered_checkpointer(
+            tmp_path / "permissive_run",
+            load_path=str(incomplete_base),
+            model_save_key_filter=[],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=["lora_"],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        m_perm = _ToyFilteredModel(with_lora=True, with_ema=True)
+        with torch.no_grad():
+            m_perm.net.other_proj.weight.fill_(-7.0)
+        opt_p, sched_p, scaler_p = _dummy_training_objects(m_perm)
+        assert ckpt_permissive.load(m_perm, opt_p, sched_p, scaler_p) == 0
+        assert torch.allclose(m_perm.net.other_proj.weight, torch.full_like(m_perm.net.other_proj.weight, -7.0))
+
+        # 3. Asymmetric EMA skip key skipping net_ema.other_proj under load_ema_to_reg=True is rejected.
+        full_base = tmp_path / "full_base" / "iter_000000100"
+        _save_base_dcp(full_base, reg_val=0.125, ema_val=0.125, bias_reg=1.0, bias_ema=1.0)
+        ckpt_asym_skip = _make_local_filtered_checkpointer(
+            tmp_path / "asym_skip_run",
+            load_path=str(full_base),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_", "net_ema.other_proj"],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="outside checkpoint.model_save_key_filter"):
+            ckpt_asym_skip.load(m_filt, opt_f, sched_f, scaler_f)
+
+        # 4. Legacy metadata-free adapter-only checkpoint (no model_save_key_filter in completion marker):
+        #    rejected on full-model warm start AND on drop-filter same-job resume under strict_resume=False,
+        #    while resuming WITH the filter restores the frozen base cleanly.
+        legacy_run = tmp_path / "legacy_run"
+        ckpt_save = _make_local_filtered_checkpointer(
+            legacy_run,
+            load_path=str(full_base),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=["lora_"],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        m_save = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt_s, sched_s, scaler_s = _dummy_training_objects(m_save)
+        assert ckpt_save.load(m_save, opt_s, sched_s, scaler_s) == 0
+        with torch.no_grad():
+            m_save.net.q_proj_moe_gen.lora_B.weight.fill_(0.375)
+        ckpt_save.save(m_save, opt_s, sched_s, scaler_s, iteration=10)
+        legacy_iter = legacy_run / "checkpoints" / "iter_000000010"
+        # Strip model_save_key_filter / base metadata to mimic a legacy metadata-free adapter-only checkpoint.
+        (legacy_iter / dcp_module.COMPLETION_MARKER).write_text(
+            json.dumps({"components": ["model", "optim", "scheduler", "trainer"], "world_size": 1})
+        )
+
+        # 4a. Full-model warm start (load_path=legacy_iter, no filter, strict_resume=False) -> rejected.
+        ckpt_legacy_warm = _make_local_filtered_checkpointer(
+            tmp_path / "legacy_warm_run",
+            load_path=str(legacy_iter),
+            model_save_key_filter=[],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=[],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        m_lw = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt_lw, sched_lw, scaler_lw = _dummy_training_objects(m_lw)
+        with pytest.raises(ValueError, match="legacy adapter-only checkpoint"):
+            ckpt_legacy_warm.load(m_lw, opt_lw, sched_lw, scaler_lw)
+
+        # 4b. Drop-filter same-job resume (no filter, strict_resume=False) -> rejected.
+        ckpt_legacy_drop = _make_local_filtered_checkpointer(
+            legacy_run,
+            load_path=str(full_base),
+            model_save_key_filter=[],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=[],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="legacy adapter-only checkpoint"):
+            ckpt_legacy_drop.load(m_lw, opt_lw, sched_lw, scaler_lw)
+
+        # 4c. Same-job resume keeping the filter restores frozen base (0.125) + adapter (0.375).
+        ckpt_legacy_keep = _make_local_filtered_checkpointer(
+            legacy_run,
+            load_path=str(full_base),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=False,
+            keys_to_skip_loading=["lora_"],
+            strict_resume=False,
+            monkeypatch=monkeypatch,
+        )
+        m_lk = _ToyFilteredModel(with_lora=True, with_ema=True)
+        with torch.no_grad():
+            m_lk.net.other_proj.weight.fill_(-7.0)
+        opt_lk, sched_lk, scaler_lk = _dummy_training_objects(m_lk)
+        assert ckpt_legacy_keep.load(m_lk, opt_lk, sched_lk, scaler_lk) == 10
+        assert torch.allclose(m_lk.net.other_proj.weight, torch.full_like(m_lk.net.other_proj.weight, 0.125))
+        assert torch.allclose(
+            m_lk.net.q_proj_moe_gen.lora_B.weight,
+            torch.full_like(m_lk.net.q_proj_moe_gen.lora_B.weight, 0.375),
+        )
+
+    def test_filtered_warm_start_and_resume_reject_in_flight_or_in_place_replaced_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Filtered warm start and resume reject active saving/deleting markers on the base and detect an
+        in-place replacement at the same path via the lightweight generation fingerprint (local + S3)."""
+        base_dir = tmp_path / "base" / "iter_000000100"
+        _save_base_dcp(base_dir, reg_val=0.125, ema_val=0.125, bias_reg=1.0, bias_ema=1.0)
+        run_root = tmp_path / "run"
+
+        # 1. Warm start rejects active saving marker on the base.
+        (base_dir / dcp_module.SAVING_MARKER).write_text("{}")
+        model = _ToyFilteredModel(with_lora=True, with_ema=True)
+        opt, sched, scaler = _dummy_training_objects(model)
+        ckpt = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(RuntimeError, match=dcp_module.SAVING_MARKER):
+            ckpt.load(model, opt, sched, scaler)
+        (base_dir / dcp_module.SAVING_MARKER).unlink()
+
+        # 2. Clean warm start + save records base_checkpoint_fingerprint.
+        assert ckpt.load(model, opt, sched, scaler) == 0
+        ckpt.save(model, opt, sched, scaler, iteration=10)
+        marker = json.loads((run_root / "checkpoints" / "iter_000000010" / dcp_module.COMPLETION_MARKER).read_text())
+        assert isinstance(marker["base_checkpoint_fingerprint"], str)
+        assert marker["base_checkpoint_fingerprint"].startswith("sha256:")
+
+        # 3. Resume rejects active saving / deleting markers on the base.
+        resumed = _ToyFilteredModel(with_lora=True, with_ema=True)
+        r_opt, r_sched, r_scaler = _dummy_training_objects(resumed)
+        for bad_marker in (dcp_module.SAVING_MARKER, dcp_module.DELETING_MARKER):
+            (base_dir / bad_marker).write_text("{}")
+            ckpt_bad = _make_local_filtered_checkpointer(
+                run_root,
+                load_path=str(base_dir),
+                model_save_key_filter=["lora_", "expert_bias"],
+                load_ema_to_reg=True,
+                keys_to_skip_loading=["lora_"],
+                monkeypatch=monkeypatch,
+            )
+            with pytest.raises(RuntimeError, match=bad_marker):
+                ckpt_bad.load(resumed, r_opt, r_sched, r_scaler)
+            (base_dir / bad_marker).unlink()
+
+        # 4. In-place base replacement at the same path (0.125 -> 0.75) is caught by fingerprint on resume.
+        _save_base_dcp(base_dir, reg_val=0.75, ema_val=0.75, bias_reg=1.0, bias_ema=1.0)
+        ckpt_replaced = _make_local_filtered_checkpointer(
+            run_root,
+            load_path=str(base_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            strict_resume=True,
+            monkeypatch=monkeypatch,
+        )
+        with pytest.raises(ValueError, match="base_checkpoint_fingerprint"):
+            ckpt_replaced.load(resumed, r_opt, r_sched, r_scaler)
+
+        # 5. S3 lightweight fingerprinting on MSCBackend & Boto3Backend detects ETag changes and rejects remaps.
+        msc_etag = {"shard": "msc-etag-1"}
+
+        class _FakeMSCStorageClient:
+            def list(self, *, path: str, include_directories: bool = False, include_url_prefix: bool = False) -> Any:
+                return iter(
+                    [
+                        SimpleNamespace(type="file", key=f"{path}.metadata", content_length=128, etag='"m1"'),
+                        SimpleNamespace(
+                            type="file",
+                            key=f"{path}__0_0.distcp",
+                            content_length=4096,
+                            etag=f'"{msc_etag["shard"]}"',
+                        ),
+                    ]
+                )
+
+            def info(self, *, path: str, strict: bool = True) -> Any:
+                raise FileNotFoundError(path)
+
+        with monkeypatch.context() as s3_mp:
+            fake_msc = SimpleNamespace(
+                _storage_client=_FakeMSCStorageClient(),
+                _translate_filepath=lambda filepath: filepath.removeprefix("s3://"),
+            )
+            s3_mp.setattr(dcp_module.easy_io, "get_file_backend", lambda *a, **k: fake_msc)
+            msc_fp1 = dcp_module.compute_dcp_checkpoint_fingerprint(
+                "s3://example-bucket/run/checkpoints/iter_000000100"
+            )
+            msc_etag["shard"] = "msc-etag-2"
+            msc_fp2 = dcp_module.compute_dcp_checkpoint_fingerprint(
+                "s3://example-bucket/run/checkpoints/iter_000000100"
+            )
+            assert msc_fp1 != msc_fp2
+
+            remapped_msc = SimpleNamespace(
+                _storage_client=_FakeMSCStorageClient(),
+                _translate_filepath=lambda filepath: filepath.replace("s3://ckpt/", "example-bucket/", 1),
+            )
+            s3_mp.setattr(dcp_module.easy_io, "get_file_backend", lambda *a, **k: remapped_msc)
+            with pytest.raises(ValueError, match="remapped by backend path_mapping"):
+                dcp_module.compute_dcp_checkpoint_fingerprint("s3://ckpt/run/checkpoints/iter_000000100")
+
+        etag_state = {"shard": "etag-gen1"}
+
+        class _FakeS3Client:
+            def list_objects_v2(self, *, Bucket: str, Prefix: str, **kwargs: Any) -> dict[str, Any]:
+                if Prefix.endswith("model/"):
+                    return {
+                        "Contents": [
+                            {"Key": f"{Prefix}.metadata", "Size": 128, "ETag": '"meta-1"'},
+                            {"Key": f"{Prefix}__0_0.distcp", "Size": 4096, "ETag": f'"{etag_state["shard"]}"'},
+                        ],
+                        "IsTruncated": False,
+                    }
+                return {"Contents": [], "IsTruncated": False}
+
+        with monkeypatch.context() as s3_mp:
+            fake_boto3 = SimpleNamespace(_client=SimpleNamespace(_client=_FakeS3Client()))
+            s3_mp.setattr(dcp_module.easy_io, "get_file_backend", lambda *a, **k: fake_boto3)
+            fp1 = dcp_module.compute_dcp_checkpoint_fingerprint("s3://bucket/run/checkpoints/iter_000000100")
+            etag_state["shard"] = "etag-gen2"
+            fp2 = dcp_module.compute_dcp_checkpoint_fingerprint("s3://bucket/run/checkpoints/iter_000000100")
+            assert fp1 != fp2
+
+        # 6. Mid-read bracketing catches a base generation change during warm start before locking fingerprint.
+        bracket_base = tmp_path / "bracket_base" / "iter_000000100"
+        _save_base_dcp(bracket_base, reg_val=0.25, ema_val=0.25, bias_reg=1.0, bias_ema=1.0)
+        warm_fps = iter(["sha256:before-warm", "sha256:after-warm"])
+        with monkeypatch.context() as fp_mp:
+            fp_mp.setattr(dcp_module, "compute_dcp_checkpoint_fingerprint", lambda *a, **k: next(warm_fps))
+            ckpt_mid = _make_local_filtered_checkpointer(
+                tmp_path / "bracket_run",
+                load_path=str(bracket_base),
+                model_save_key_filter=["lora_", "expert_bias"],
+                load_ema_to_reg=True,
+                keys_to_skip_loading=["lora_"],
+                monkeypatch=fp_mp,
+            )
+            m_mid = _ToyFilteredModel(with_lora=True, with_ema=True)
+            o_mid, s_mid, sc_mid = _dummy_training_objects(m_mid)
+            with pytest.raises(RuntimeError, match="changed during load"):
+                ckpt_mid.load(m_mid, o_mid, s_mid, sc_mid)
+            assert ckpt_mid._locked_base_checkpoint_fingerprint is None
+
+        # 7. Byte-identical local backup restore (new inodes at the same path) keeps the same portable
+        #    base_checkpoint_fingerprint and resumes cleanly.
+        import shutil
+
+        backup_base = tmp_path / "backup_base" / "iter_000000100"
+        _save_base_dcp(backup_base, reg_val=0.25, ema_val=0.25, bias_reg=1.0, bias_ema=1.0)
+        backup_run = tmp_path / "backup_run"
+        ckpt_b1 = _make_local_filtered_checkpointer(
+            backup_run,
+            load_path=str(backup_base),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        m_b = _ToyFilteredModel(with_lora=True, with_ema=True)
+        o_b, s_b, sc_b = _dummy_training_objects(m_b)
+        assert ckpt_b1.load(m_b, o_b, s_b, sc_b) == 0
+        ckpt_b1.save(m_b, o_b, s_b, sc_b, iteration=12)
+
+        backup_copy = tmp_path / "backup_copy_tmp"
+        shutil.copytree(backup_base, backup_copy, copy_function=shutil.copy2)
+        orig_ino = (backup_base / "model" / ".metadata").stat().st_ino
+        # Keep the old directory allocated while moving the copy into place so the filesystem cannot recycle orig_ino.
+        backup_base.rename(tmp_path / "backup_base_old")
+        backup_copy.rename(backup_base)
+        assert (backup_base / "model" / ".metadata").stat().st_ino != orig_ino
+
+        ckpt_b2 = _make_local_filtered_checkpointer(
+            backup_run,
+            load_path=str(backup_base),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        m_b2 = _ToyFilteredModel(with_lora=True, with_ema=True)
+        o_b2, s_b2, sc_b2 = _dummy_training_objects(m_b2)
+        assert ckpt_b2.load(m_b2, o_b2, s_b2, sc_b2) == 12
+
+    def test_checkpoint_config_filter_is_fresh_per_instance_and_kw_only(self) -> None:
+        """``model_save_key_filter`` must not share a mutable default list or shift positional args before ``jit``."""
+        from cosmos_framework.configs.core.config import (
+            CheckpointConfig,
+            JITConfig,
+            ObjectStoreConfig,
+        )
+
+        cfg1 = CheckpointConfig()
+        cfg1.model_save_key_filter.append("lora_")
+        cfg2 = CheckpointConfig()
+        assert cfg2.model_save_key_filter == []
+
+        custom_jit = JITConfig(enabled=True)
+        cfg_pos = CheckpointConfig(
+            None,
+            None,
+            False,
+            None,
+            64 * 1024 * 1024,
+            False,
+            ObjectStoreConfig(),
+            999999999,
+            0,
+            True,
+            True,
+            ObjectStoreConfig(),
+            "",
+            False,
+            False,
+            [],
+            custom_jit,
+        )
+        assert cfg_pos.jit == custom_jit
+        assert cfg_pos.model_save_key_filter == []
+
+    def test_local_warm_start_prefers_direct_model_dir_and_preserves_unfiltered_selection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unfiltered warm starts keep base directory selection unchanged, and an explicitly usable local
+        checkpoint (``<load_path>/model``) takes precedence over ``latest_checkpoint.txt`` even when filtered."""
+        direct_dir = tmp_path / "direct_ckpt"
+        _save_base_dcp(direct_dir, reg_val=0.25, ema_val=0.25, bias_reg=1.0, bias_ema=1.0)
+        other_iter = direct_dir / "iter_000000999"
+        _save_base_dcp(other_iter, reg_val=0.9, ema_val=0.9, bias_reg=1.0, bias_ema=1.0)
+        (direct_dir / "latest_checkpoint.txt").write_text("iter_000000999\n")
+
+        # 1. Both unfiltered and filtered warm starts use direct_dir when direct_dir/model exists.
+        for flt in ([], ["lora_"]):
+            ckpt = _make_local_filtered_checkpointer(
+                tmp_path / f"run_direct_{len(flt)}",
+                load_path=str(direct_dir),
+                model_save_key_filter=flt,
+                monkeypatch=monkeypatch,
+            )
+            _, source = ckpt.keys_to_resume_during_load()
+            assert source is not None
+            assert source.path == str(direct_dir)
+
+        # 2. Job root without direct model/: unfiltered preserves raw path, filtered resolves latest pointer.
+        job_root = tmp_path / "job_root"
+        job_iter = job_root / "checkpoints" / "iter_000000100"
+        _save_base_dcp(job_iter, reg_val=0.25, ema_val=0.25, bias_reg=1.0, bias_ema=1.0)
+        (job_root / "checkpoints" / "latest_checkpoint.txt").write_text("iter_000000100\n")
+
+        ckpt_unfiltered = _make_local_filtered_checkpointer(
+            tmp_path / "run_root_unfiltered",
+            load_path=str(job_root),
+            model_save_key_filter=[],
+            monkeypatch=monkeypatch,
+        )
+        _, src_unfiltered = ckpt_unfiltered.keys_to_resume_during_load()
+        assert src_unfiltered is not None
+        assert src_unfiltered.path == str(job_root)
+
+        ckpt_filtered = _make_local_filtered_checkpointer(
+            tmp_path / "run_root_filtered",
+            load_path=str(job_root),
+            model_save_key_filter=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        _, src_filtered = ckpt_filtered.keys_to_resume_during_load()
+        assert src_filtered is not None
+        assert src_filtered.path == str(job_iter.resolve())
+
+        # 3. Direct DCP in a directory literally named 'checkpoints' (with a pointer to another iter)
+        #    round-trips warm start -> filtered save -> same-job resume consistently.
+        ckpt_named_dir = tmp_path / "named_parent" / "checkpoints"
+        _save_base_dcp(ckpt_named_dir, reg_val=0.3, ema_val=0.3, bias_reg=1.0, bias_ema=1.0)
+        (ckpt_named_dir / "latest_checkpoint.txt").write_text("iter_000000999\n")
+        named_run = tmp_path / "named_checkpoints_run"
+        ckpt_n1 = _make_local_filtered_checkpointer(
+            named_run,
+            load_path=str(ckpt_named_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        m_n1 = _ToyFilteredModel(with_lora=True, with_ema=True)
+        o_n1, s_n1, sc_n1 = _dummy_training_objects(m_n1)
+        assert ckpt_n1.load(m_n1, o_n1, s_n1, sc_n1) == 0
+        ckpt_n1.save(m_n1, o_n1, s_n1, sc_n1, iteration=50)
+
+        ckpt_n2 = _make_local_filtered_checkpointer(
+            named_run,
+            load_path=str(ckpt_named_dir),
+            model_save_key_filter=["lora_", "expert_bias"],
+            load_ema_to_reg=True,
+            keys_to_skip_loading=["lora_"],
+            monkeypatch=monkeypatch,
+        )
+        m_n2 = _ToyFilteredModel(with_lora=True, with_ema=True)
+        o_n2, s_n2, sc_n2 = _dummy_training_objects(m_n2)
+        assert ckpt_n2.load(m_n2, o_n2, s_n2, sc_n2) == 50
+
+
+def _two_rank_metadata_failure_worker(rank: int, root: str, mode: str) -> None:
+    """Two-rank Gloo worker confirming rank-local metadata read errors never hang peer ranks."""
+    from datetime import timedelta
+
+    from cosmos_framework.checkpoint import lora_overlay as overlay_module
+    from cosmos_framework.configs.core.config import ObjectStoreConfig
+
+    dcp_module.dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root}/rendezvous_{mode}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        base_dir = Path(root) / "base" / "iter_000000100"
+        if mode == "filtered_warm_start_metadata_error":
+            ckpt = dcp_module.DistributedCheckpointer.__new__(dcp_module.DistributedCheckpointer)
+            ckpt.config_checkpoint = SimpleNamespace(load_ema_to_reg=False, kv_init=None, dcp_load_dedup=True)
+            ckpt._last_warm_start_kv_conversion = None
+            model = _ToyFilteredModel(with_lora=True, with_ema=False)
+            source = dcp_module.CheckpointLoadSource(
+                path=str(base_dir), object_store=ObjectStoreConfig(), backend_key=None, warm_start=True
+            )
+
+            class _Rank1BadMetadataReader(dcp_module.FileSystemReader):
+                def read_metadata(self) -> Any:
+                    if rank == 1:
+                        raise RuntimeError("rank1 metadata read failure")
+                    return super().read_metadata()
+
+            reader = _Rank1BadMetadataReader(str(base_dir / "model"))
+            planner = dcp_module.CustomLoadPlanner(
+                allow_partial_load=True, keys_to_skip_loading=["lora_"], dedup=True, global_rank=rank
+            )
+            with pytest.raises(RuntimeError, match="frozen base model metadata preflight failed on at least one rank"):
+                ckpt._load_model_component(
+                    model,
+                    source,
+                    str(base_dir / "model"),
+                    reader,
+                    planner,
+                    ["lora_"],
+                    rank,
+                    omitted_key_filter=["lora_", "expert_bias"],
+                )
+        elif mode == "lora_overlay_metadata_error":
+            overlay_dir = Path(root) / "overlay"
+            model = _ToyFilteredModel(with_lora=True, with_ema=False)
+            orig_open = overlay_module._open_overlay_storage_reader
+
+            def _fail_rank1_open(*args: Any, **kwargs: Any) -> Any:
+                if rank == 1:
+                    raise RuntimeError("rank1 overlay metadata read failure")
+                return orig_open(*args, **kwargs)
+
+            overlay_module._open_overlay_storage_reader = _fail_rank1_open
+            try:
+                with pytest.raises(RuntimeError, match="LoRA overlay metadata preflight failed on at least one rank"):
+                    overlay_module.load_lora_dcp_overlay(
+                        model,
+                        overlay_module.LoRAOverlayConfig(checkpoint_path=str(overlay_dir)),
+                        prefer_ema=False,
+                    )
+            finally:
+                overlay_module._open_overlay_storage_reader = orig_open
+        elif mode == "filtered_resume_adapter_read_error":
+            overlay_dir = Path(root) / "overlay"
+            ckpt = dcp_module.DistributedCheckpointer.__new__(dcp_module.DistributedCheckpointer)
+            ckpt.config_checkpoint = SimpleNamespace(load_ema_to_reg=False, kv_init=None, dcp_load_dedup=False)
+            ckpt._last_warm_start_kv_conversion = None
+            model = _ToyFilteredModel(with_lora=True, with_ema=False)
+            source = dcp_module.CheckpointLoadSource(
+                path=str(overlay_dir), object_store=ObjectStoreConfig(), backend_key=None, warm_start=False
+            )
+            reader = dcp_module.FileSystemReader(str(overlay_dir / "model"))
+            planner = dcp_module.CustomLoadPlanner(
+                allow_partial_load=False, keys_to_skip_loading=[], dedup=False, global_rank=rank
+            )
+            orig_dcp_load = dcp_module.dcp.load
+
+            def _fail_rank1_adapter_read(*args: Any, **kwargs: Any) -> Any:
+                if rank == 1:
+                    raise RuntimeError("rank1 adapter shard read failure")
+                return orig_dcp_load(*args, **kwargs)
+
+            dcp_module.dcp.load = _fail_rank1_adapter_read
+            try:
+                with pytest.raises(RuntimeError, match="frozen base model read failed on at least one rank"):
+                    ckpt._load_model_component(
+                        model,
+                        source,
+                        str(overlay_dir / "model"),
+                        reader,
+                        planner,
+                        [],
+                        rank,
+                        key_filter=["lora_"],
+                    )
+            finally:
+                dcp_module.dcp.load = orig_dcp_load
+    finally:
+        dcp_module.dist.destroy_process_group()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "mode",
+    ["filtered_warm_start_metadata_error", "lora_overlay_metadata_error", "filtered_resume_adapter_read_error"],
+)
+def test_two_rank_gloo_metadata_read_failures_converge_without_hanging(tmp_path: Path, mode: str) -> None:
+    """Rank-local metadata/read failures in filtered base, adapter replay, and LoRA overlay abort every rank."""
+    import torch.multiprocessing as mp
+
+    base_dir = tmp_path / "base" / "iter_000000100"
+    _save_base_dcp(base_dir, reg_val=0.25, ema_val=0.25, bias_reg=1.0, bias_ema=1.0)
+    if mode in ("lora_overlay_metadata_error", "filtered_resume_adapter_read_error"):
+        overlay_dir = tmp_path / "overlay"
+        model = _ToyFilteredModel(with_lora=True, with_ema=False)
+        sd = {k: v for k, v in dcp_module.ModelWrapper(model).state_dict().items() if "lora_" in k}
+        dcp_module.dcp.save(sd, storage_writer=dcp_module.FileSystemWriter(str(overlay_dir / "model")), no_dist=True)
+    mp.spawn(_two_rank_metadata_failure_worker, args=(str(tmp_path), mode), nprocs=2, join=True)
 
 
 @pytest.mark.L0

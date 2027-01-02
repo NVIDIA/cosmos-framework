@@ -14,7 +14,12 @@ from pathlib import Path
 import pytest
 
 from cosmos_framework.posttrain.utils import host_memory as host_memory_module
-from cosmos_framework.posttrain.utils.host_memory import HostMemory, host_memory, log_host_memory
+from cosmos_framework.posttrain.utils.host_memory import (
+    HostMemory,
+    allocated_memory_bytes,
+    host_memory,
+    log_host_memory,
+)
 
 GIB = 2**30
 STEP_CGROUP = "/system.slice/slurmstepd.scope/job_461919/step_0/user/task_0"
@@ -50,6 +55,33 @@ def _cgroup_v1(root: Path, path: str, *, usage: int, limit: int) -> str:
     (base / "memory.usage_in_bytes").write_text(f"{usage}\n", encoding="ascii")
     (base / "memory.limit_in_bytes").write_text(f"{limit}\n", encoding="ascii")
     return str(root / "cgroup")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_node_allocation_uses_job_ancestors_and_slurm_without_a_memory_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU", "SLURM_CPUS_ON_NODE"):
+        monkeypatch.delenv(name, raising=False)
+    proc = _proc(tmp_path, cgroup=f"0::{STEP_CGROUP}\n")
+    root = _cgroup_v2(tmp_path, STEP_CGROUP, current=4 * GIB, maximum="max")
+    assert allocated_memory_bytes(proc, root) == 920 * GIB
+    job = str(Path(STEP_CGROUP).parents[2])
+    _cgroup_v2(tmp_path, job, current=5 * GIB, maximum=str(880000 << 20))
+    assert allocated_memory_bytes(proc, root) == 880000 << 20
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "700000")
+    assert allocated_memory_bytes(proc, root) == 700000 << 20
+
+    v1 = tmp_path / "v1"
+    proc = _proc(v1, cgroup=f"12:memory:{STEP_CGROUP}\n")
+    root = _cgroup_v1(v1, STEP_CGROUP, usage=6 * GIB, limit=V1_UNLIMITED)
+    _cgroup_v1(v1, job, usage=8 * GIB, limit=256 * GIB)
+    assert allocated_memory_bytes(proc, root) == 256 * GIB
+    monkeypatch.delenv("SLURM_MEM_PER_NODE")
+    monkeypatch.setenv("SLURM_MEM_PER_CPU", "2048")
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "32")
+    assert allocated_memory_bytes(proc, root) == 64 * GIB
 
 
 @pytest.mark.L0

@@ -351,6 +351,8 @@ class CausalPolicyTrainer(BaseTrainer):
         # alone can't reveal that, so the shape travels with it (checked in `load_state_dict`).
         self.n_mini = max(1, int(n_mini))
         self._data_state_required: bool = False
+        # Only a served SingleTurn R3 controller supplies these resolved runtime choices.
+        self.single_turn_r3: dict[str, bool] | None = None
         self._forward_determinism_checked = False  # π_old ahead pass precondition, checked once
         # Consumed optimizer attempts since the last LR-schedule tick. The schedule advances on the
         # COLLECTED-BATCH clock (once per n_mini attempts), matching cosmos-rl, so a batch's n_mini
@@ -1288,6 +1290,8 @@ class CausalPolicyTrainer(BaseTrainer):
                 "objective_identity": dict(self.objective_identity),
                 "data_state_required": self._data_state_required,
             }
+            if self.single_turn_r3 is not None:
+                state["single_turn_r3"] = dict(self.single_turn_r3)
             if self.continuation_identity:
                 state["continuation_identity"] = dict(self.continuation_identity)
             if self.validation_state.restored_state is not None and not self.validation_state.configured:

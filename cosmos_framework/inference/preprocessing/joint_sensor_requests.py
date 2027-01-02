@@ -22,6 +22,7 @@ D6 refusal of ``multiview_requests`` narrows to the sensors the snapshot has no 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from collections.abc import Callable, Sequence
@@ -217,123 +218,127 @@ def prepare_joint_camera_side(
     partitioner: Any = None,
     video_loader: MediaLoader | None = None,
     image_loader: MediaLoader | None = None,
+    sync_before_media: Callable[[], Any] = contextlib.nullcontext,
 ) -> JointCameraSide:
     """``_prepare_joint_camera_side`` (:3268): captions, frame count and per-view control / condition pixels.
 
     Both joint modes present the cameras identically -- the second sensor is what differs -- so this runs once here rather
     than once per sensor, which is what keeps the modes from drifting apart. ``mode_name`` only names the mode in errors.
     """
-    multiview = sample.multiview
-    assert multiview is not None
-    if sample.resolution is None:
-        raise ValueError(f"resolution is required for joint {mode_name} inference")
-    tokenizer_vision_gen = getattr(pipeline, "tokenizer_vision_gen", None)
-    if tokenizer_vision_gen is None:
-        raise ValueError(f"joint {mode_name} inference requires a vision tokenizer")
+    with sync_before_media():
+        multiview = sample.multiview
+        assert multiview is not None
+        if sample.resolution is None:
+            raise ValueError(f"resolution is required for joint {mode_name} inference")
+        tokenizer_vision_gen = getattr(pipeline, "tokenizer_vision_gen", None)
+        if tokenizer_vision_gen is None:
+            raise ValueError(f"joint {mode_name} inference requires a vision tokenizer")
 
-    views = multiview.views
-    if not views:
-        raise ValueError(f"joint {mode_name} transfer requires at least one multiview view")
+        views = multiview.views
+        if not views:
+            raise ValueError(f"joint {mode_name} transfer requires at least one multiview view")
 
-    camera_width, camera_height = sample.vision_size
-    num_camera_frames = sample.num_frames
-    view_prompts: list[str] | None = None
-    if multiview.load_caption_from_data:
-        caption_chunks = _window_caption_chunks(sample) or multiview_captions.load_caption_chunks(sample)
-        if not multiview.use_first_chunk_only and len(caption_chunks) > 1:
-            raise ValueError(
-                f"Joint {mode_name} inference currently generates one caption chunk; "
-                "set multiview.use_first_chunk_only=True."
-            )
-        caption_chunk = caption_chunks[0]
-        num_camera_frames = multiview_captions.chunk_frame_count(sample, [caption_chunk])
-        sample = sample.model_copy(update={"prompt": caption_chunk.prompt, "num_frames": num_camera_frames})
-        if per_view_captions:
-            if caption_chunk.view_prompts is None:
-                raise ValueError("Joint per-view caption inference requires one caption for every camera")
-            view_prompts = list(caption_chunk.view_prompts)
-    elif per_view_captions:
-        raise ValueError(
-            "This checkpoint tokenizes one caption per camera (separate_view_text_tokenization). "
-            f"Run with --load-caption-from-data so joint {mode_name} inference can read the "
-            "per-camera caption files."
-        )
-
-    # Keep an explicit output limit on the camera clock. The VAE may need padded frames (e.g. 65 for a 63-frame clip);
-    # those are not sensor targets.
-    output_camera_frames = min(num_camera_frames, sample.max_frames or num_camera_frames)
-    temporal_compression_factor = int(
-        _read(_read(getattr(pipeline, "config", None), "tokenizer"), "temporal_compression_factor")
-        or tokenizer_vision_gen.temporal_compression_factor
-    )
-    num_camera_frames = (
-        math.ceil((output_camera_frames - 1) / temporal_compression_factor) * temporal_compression_factor + 1
-    )
-    if sample.max_frames is None:
-        output_camera_frames = num_camera_frames
-    if getattr(multiview, "camera_given", False) and output_camera_frames != num_camera_frames:
-        # The VAE pads an off-grid count with repeated pixels, which a given camera would mark clean: refuse it (training
-        # snaps the kept count down to the tokenizer grid).
-        raise ValueError(
-            f"camera_given keeps {output_camera_frames} frames, off the tokenizer's {temporal_compression_factor}k+1 grid; "
-            f"use {num_camera_frames - temporal_compression_factor} or {num_camera_frames}"
-        )
-    camera_fps = float(sample.fps)
-    # The window on the clip's 30 fps source clock: every camera, sweep and scan is read from ``start``, the cameras every
-    # ``stride`` source frames. None keeps the legacy read (the first frames of each file) for every other request.
-    window = joint_source_window(sample)
-    start, stride = window if window is not None else (0, 1)
-    if window is not None and output_camera_frames != window_kept_frames(sample):
-        # The opening was chosen for window_kept_frames; a different camera count would read past what was checked.
-        raise ValueError(
-            f"a source-clock request keeps {output_camera_frames} camera frames but its window was placed for "
-            f"{window_kept_frames(sample)}; give num_frames on the tokenizer's {temporal_compression_factor}k+1 grid"
-        )
-    if window is not None and multiview.load_caption_from_data:
-        # The kept source frames must sit inside the caption chunk the prompt is read from.
-        from cosmos_framework.datasets.generator.multiview.caption_chunks import (
-            validate_caption_coverage,
-        )
-
-        assert caption_chunk.frame_ranges_by_camera is not None
-        for camera_key, frame_range in caption_chunk.frame_ranges_by_camera.items():
-            validate_caption_coverage(camera_key, frame_range, (start, start + stride * (output_camera_frames - 1) + 1))
-
-    def source_span(count: int) -> int:  # source frames that hold ``count`` kept frames
-        return start + stride * (count - 1) + 1
-
-    media_requests: list[tuple[Path, int, str]] = []
-    for view_index, view in enumerate(views):
-        if view.control_path is None:
-            raise ValueError(
-                f"joint {mode_name} transfer requires control_path for every view (missing at views[{view_index}])"
-            )
-        media_requests.append((Path(view.control_path), source_span(output_camera_frames), "first"))
-    camera_given = bool(getattr(multiview, "camera_given", False))
-    if multiview.has_condition_vision:
-        if not sample.condition_frame_indexes_vision and not camera_given:
-            raise ValueError("Joint camera conditioning requires at least one condition frame index")
-        if camera_given:
-            # RGB-to-sensor: the whole real clip of every camera, on the frames the caller keeps (padding is not real).
-            num_condition_pixel_frames = output_camera_frames
-        elif multiview.condition_vision_mode == ConditionVisionMode.VIDEO:
-            num_condition_latent_frames = max(sample.condition_frame_indexes_vision) + 1
-            num_condition_pixel_frames = int(
-                tokenizer_vision_gen.get_pixel_num_frames(
-                    num_condition_latent_frames, resolution=_read(getattr(pipeline, "config", None), "resolution")
+        camera_width, camera_height = sample.vision_size
+        num_camera_frames = sample.num_frames
+        view_prompts: list[str] | None = None
+        if multiview.load_caption_from_data:
+            caption_chunks = _window_caption_chunks(sample) or multiview_captions.load_caption_chunks(sample)
+            if not multiview.use_first_chunk_only and len(caption_chunks) > 1:
+                raise ValueError(
+                    f"Joint {mode_name} inference currently generates one caption chunk; "
+                    "set multiview.use_first_chunk_only=True."
                 )
+            caption_chunk = caption_chunks[0]
+            num_camera_frames = multiview_captions.chunk_frame_count(sample, [caption_chunk])
+            sample = sample.model_copy(update={"prompt": caption_chunk.prompt, "num_frames": num_camera_frames})
+            if per_view_captions:
+                if caption_chunk.view_prompts is None:
+                    raise ValueError("Joint per-view caption inference requires one caption for every camera")
+                view_prompts = list(caption_chunk.view_prompts)
+        elif per_view_captions:
+            raise ValueError(
+                "This checkpoint tokenizes one caption per camera (separate_view_text_tokenization). "
+                f"Run with --load-caption-from-data so joint {mode_name} inference can read the "
+                "per-camera caption files."
             )
-        else:
-            num_condition_pixel_frames = 1
-        for view in views:
-            assert view.vision_path is not None
-            media_requests.append(
-                (
-                    Path(view.vision_path),
-                    source_span(num_condition_pixel_frames) if window is not None else num_condition_pixel_frames,
-                    sample.condition_video_keep or "first",
+
+        # Keep an explicit output limit on the camera clock. The VAE may need padded frames (e.g. 65 for a 63-frame clip);
+        # those are not sensor targets.
+        output_camera_frames = min(num_camera_frames, sample.max_frames or num_camera_frames)
+        temporal_compression_factor = int(
+            _read(_read(getattr(pipeline, "config", None), "tokenizer"), "temporal_compression_factor")
+            or tokenizer_vision_gen.temporal_compression_factor
+        )
+        num_camera_frames = (
+            math.ceil((output_camera_frames - 1) / temporal_compression_factor) * temporal_compression_factor + 1
+        )
+        if sample.max_frames is None:
+            output_camera_frames = num_camera_frames
+        if getattr(multiview, "camera_given", False) and output_camera_frames != num_camera_frames:
+            # The VAE pads an off-grid count with repeated pixels, which a given camera would mark clean: refuse it (training
+            # snaps the kept count down to the tokenizer grid).
+            raise ValueError(
+                f"camera_given keeps {output_camera_frames} frames, off the tokenizer's {temporal_compression_factor}k+1 grid; "
+                f"use {num_camera_frames - temporal_compression_factor} or {num_camera_frames}"
+            )
+        camera_fps = float(sample.fps)
+        # The window on the clip's 30 fps source clock: every camera, sweep and scan is read from ``start``, the cameras every
+        # ``stride`` source frames. None keeps the legacy read (the first frames of each file) for every other request.
+        window = joint_source_window(sample)
+        start, stride = window if window is not None else (0, 1)
+        if window is not None and output_camera_frames != window_kept_frames(sample):
+            # The opening was chosen for window_kept_frames; a different camera count would read past what was checked.
+            raise ValueError(
+                f"a source-clock request keeps {output_camera_frames} camera frames but its window was placed for "
+                f"{window_kept_frames(sample)}; give num_frames on the tokenizer's {temporal_compression_factor}k+1 grid"
+            )
+        if window is not None and multiview.load_caption_from_data:
+            # The kept source frames must sit inside the caption chunk the prompt is read from.
+            from cosmos_framework.datasets.generator.multiview.caption_chunks import (
+                validate_caption_coverage,
+            )
+
+            assert caption_chunk.frame_ranges_by_camera is not None
+            for camera_key, frame_range in caption_chunk.frame_ranges_by_camera.items():
+                validate_caption_coverage(
+                    camera_key, frame_range, (start, start + stride * (output_camera_frames - 1) + 1)
                 )
-            )
+
+        def source_span(count: int) -> int:  # source frames that hold ``count`` kept frames
+            return start + stride * (count - 1) + 1
+
+        media_requests: list[tuple[Path, int, str]] = []
+        for view_index, view in enumerate(views):
+            if view.control_path is None:
+                raise ValueError(
+                    f"joint {mode_name} transfer requires control_path for every view (missing at views[{view_index}])"
+                )
+            media_requests.append((Path(view.control_path), source_span(output_camera_frames), "first"))
+        camera_given = bool(getattr(multiview, "camera_given", False))
+        if multiview.has_condition_vision:
+            if not sample.condition_frame_indexes_vision and not camera_given:
+                raise ValueError("Joint camera conditioning requires at least one condition frame index")
+            if camera_given:
+                # RGB-to-sensor: the whole real clip of every camera, on the frames the caller keeps (padding is not real).
+                num_condition_pixel_frames = output_camera_frames
+            elif multiview.condition_vision_mode == ConditionVisionMode.VIDEO:
+                num_condition_latent_frames = max(sample.condition_frame_indexes_vision) + 1
+                num_condition_pixel_frames = int(
+                    tokenizer_vision_gen.get_pixel_num_frames(
+                        num_condition_latent_frames, resolution=_read(getattr(pipeline, "config", None), "resolution")
+                    )
+                )
+            else:
+                num_condition_pixel_frames = 1
+            for view in views:
+                assert view.vision_path is not None
+                media_requests.append(
+                    (
+                        Path(view.vision_path),
+                        source_span(num_condition_pixel_frames) if window is not None else num_condition_pixel_frames,
+                        sample.condition_video_keep or "first",
+                    )
+                )
     # Controls and condition clips are loaded as one round-robin plan in that order.
     camera_media = load_joint_camera_media(
         media_requests,

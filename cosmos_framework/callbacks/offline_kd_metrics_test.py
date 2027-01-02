@@ -19,6 +19,7 @@ from cosmos_framework.callbacks.offline_kd_metrics import (
 )
 from cosmos_framework.checkpoint import dcp as dcp_checkpointer
 from cosmos_framework.contracts.offline_kd import METRIC_SUMS, OfflineKDConfig, resume_changes
+from cosmos_framework.datasets.reasoner.pack_plan_teacher import build_pack_plan_kd_dataloader
 from cosmos_framework.runtime.device import get_rand_state_dict
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
@@ -107,7 +108,7 @@ def test_the_trainer_state_restores_every_string_leaf_a_callback_wrote(
     recorder = SimpleNamespace(on_load_checkpoint=lambda model, state_dict: seen.append(dict(state_dict)))
     assert _load(tmp_path / "both", recorder, {"model", "trainer"}, monkeypatch) == 7
     assert seen[-1]["dataset_exposure"] == "{}"
-    assert json.loads(seen[-1]["offline_kd"]) == OfflineKDConfig().settings()
+    assert json.loads(seen[-1]["offline_kd"]) == OfflineKDConfig().settings() | {"teacher": None}
     assert _load(tmp_path / "none", recorder, {"model", "trainer"}, monkeypatch) == 7
     assert set(seen[-1]) == {"grad_scaler", "iteration", "rng_state_0"}  # as before
 
@@ -142,6 +143,54 @@ def test_a_resume_stops_when_the_data_draw_calibration_changes_in_place(
     table.write_text(json.dumps({"edges": [0.05], "c": [0.8, 0.8]}))  # the same path, other values
     with pytest.raises(RuntimeError, match="data_draw_calibration"):
         _load(tmp_path / "kd", _callback(**draw, kd_data_draw_calib=str(table)), {"trainer"}, monkeypatch)
+
+
+def test_a_resume_stops_when_the_teacher_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of tracked change (Rohit): the teacher's content identifier rides with the settings. A moved copy resumes,
+    another teacher of the plan stops, and a checkpoint or cache without an identifier is not compared."""
+    identities = {"/a": "1" * 64, "/moved": "1" * 64, "/other": "2" * 64, "/old": None}
+    monkeypatch.setattr(offline_kd_metrics, "teacher_identity", lambda plan_dir, root: identities[root])
+
+    def on(root: str) -> OfflineKDMetrics:
+        callback = _callback()
+        callback.config.dataloader_train = {"_target_": build_pack_plan_kd_dataloader, "plan_dir": "/plan",
+                                            "teacher_root": root}  # fmt: skip
+        return callback
+
+    _save(tmp_path / "kd", on("/a"))
+    assert _load(tmp_path / "kd", on("/moved"), {"trainer"}, monkeypatch) == 7
+    assert _load(tmp_path / "kd", on("/old"), {"trainer"}, monkeypatch) == 7
+    with pytest.raises(RuntimeError, match=r"teacher 1{64} -> 2{64} \(now reading /other\)"):
+        _load(tmp_path / "kd", on("/other"), {"trainer"}, monkeypatch)
+    _save(tmp_path / "before", _callback())  # a checkpoint written before the identifier was saved
+    assert _load(tmp_path / "before", on("/other"), {"trainer"}, monkeypatch) == 7
+
+
+def test_the_teacher_identity_is_read_and_logged_at_train_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of tracked change (George): a fresh run reads the teacher metadata at start-up on every rank, not first at a
+    checkpoint save hours later (a rank that fails there would leave the others in the save collectives), and says
+    whether the resume check is active."""
+    reads: list[str] = []
+    messages: list[tuple[str, str]] = []
+    identities = {"/a": "1" * 64, "/none": None}
+    monkeypatch.setattr(
+        offline_kd_metrics, "teacher_identity", lambda plan_dir, root: reads.append(root) or identities[root]
+    )
+    monkeypatch.setattr(offline_kd_metrics.log, "info", lambda msg, *a, **k: messages.append(("info", msg)))
+    monkeypatch.setattr(offline_kd_metrics.log, "warning", lambda msg, *a, **k: messages.append(("warning", msg)))
+    for root in ("/a", "/none"):
+        callback = _callback()
+        callback.config.dataloader_train = {"_target_": build_pack_plan_kd_dataloader, "plan_dir": "/plan",
+                                            "teacher_root": root}  # fmt: skip
+        callback.on_train_start(None, iteration=0)
+        assert reads[-1] == root
+        callback.on_save_checkpoint(None, {"trainer": {}})  # cached: no second read
+        assert reads.count(root) == 1
+    assert ("info", f"[offline-kd] teacher identity {'1' * 64} (/a)") in messages
+    assert any(kind == "warning" and "records no row-file digests" in msg for kind, msg in messages)
+    callback = _callback(offline_kd=False)  # without KD nothing is read
+    callback.on_train_start(None, iteration=0)
+    assert len(reads) == 2
 
 
 @pytest.mark.parametrize(

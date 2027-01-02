@@ -12,6 +12,8 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
+from omegaconf import OmegaConf
+
 from cosmos_framework.data.augmentors.deterministic_rng import DeterministicAugmentor
 from cosmos_framework.datasets.generator.lance.offline_pack_catalog import (
     build_sample_catalog_descriptor,
@@ -111,6 +113,64 @@ def _align_noop_added_arguments(runtime: Any, measured: Any) -> Any:
             unchanged = type(aligned.get(key)) is type(value) and aligned.get(key) == value
             if key in aligned and key not in measured and unchanged:
                 del aligned[key]
+    return aligned
+
+
+# Constructor arguments that only change how a stage runs, never what it produces: any value matches the measured
+# catalog. FFmpeg's decoder threads decode the same frames whatever their number.
+_EXECUTION_ONLY_ARGUMENTS: dict[str, tuple[str, ...]] = {
+    "cosmos_framework.datasets.generator.augmentors.reasoner.bytes_to_media.BytesToMedia": (
+        "num_threads",
+    ),
+}
+# Their constructor defaults, which a resume identity uses in place of the configured values.
+_EXECUTION_ONLY_DEFAULTS: dict[str, dict[str, Any]] = {
+    "cosmos_framework.datasets.generator.augmentors.reasoner.bytes_to_media.BytesToMedia": {
+        "num_threads": 0,
+    },
+}
+
+
+def normalize_execution_only_arguments(config: Any) -> Any:
+    """``config`` with each execution-only argument it sets replaced by the constructor default (key order kept).
+
+    A resume identity built from it does not depend on those arguments. LazyCall fills in constructor defaults, so a
+    cursor saved before a preset set one of them (such as the decoder threads) hashed the default value, and keeps
+    its identity.
+    """
+    if OmegaConf.is_config(config):
+        config = OmegaConf.to_container(config, resolve=True)
+    if isinstance(config, Mapping):
+        normalized = {key: normalize_execution_only_arguments(value) for key, value in config.items()}
+        if "_target_" in normalized:
+            target = canonicalize_rollout_value(normalized["_target_"])
+            for name, defaults in _EXECUTION_ONLY_DEFAULTS.items():
+                if target in (name, {"python_type": name}):
+                    for key, default in defaults.items():
+                        if key in normalized:
+                            normalized[key] = default
+        return normalized
+    if isinstance(config, (list, tuple)):
+        return [normalize_execution_only_arguments(item) for item in config]
+    return config
+
+
+def _align_execution_only_arguments(runtime: Any, measured: Any) -> Any:
+    """Take the measured value of every execution-only argument, so changing it needs no new artifacts."""
+    if not isinstance(runtime, Mapping) or not isinstance(measured, Mapping):
+        return runtime
+    aligned = {key: _align_execution_only_arguments(value, measured.get(key)) for key, value in runtime.items()}
+    target = aligned.get("_target_")
+    if target is None or target != measured.get("_target_"):
+        return aligned
+    for name, arguments in _EXECUTION_ONLY_ARGUMENTS.items():
+        if target not in (name, {"python_type": name}):
+            continue
+        for key in arguments:
+            if key in measured:
+                aligned[key] = measured[key]
+            else:
+                aligned.pop(key, None)
     return aligned
 
 
@@ -231,8 +291,11 @@ def _runtime_augmentors(
     checked_models: dict[str, dict[str, Any]],
 ) -> Any:
     aligned, transport_changed = _align_local_processor_transport(
-        _align_noop_added_arguments(
-            _align_disabled_reasoning_prefix_mask(runtime, measured),
+        _align_execution_only_arguments(
+            _align_noop_added_arguments(
+                _align_disabled_reasoning_prefix_mask(runtime, measured),
+                measured,
+            ),
             measured,
         ),
         measured,

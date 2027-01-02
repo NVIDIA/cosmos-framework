@@ -252,6 +252,49 @@ class CheckDocsAndImportsTest(unittest.TestCase):
                 },
             )
 
+    def test_diffusers_selector_cannot_bypass_a_missing_parser(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            check = check_docs_and_imports._make_cli_checker(Path(tmp))
+            self.assertEqual(
+                check("cosmos_framework.inference", "--backend diffusers --height 512"),
+                {"--backend", "--height"},
+            )
+
+    def test_inference_flags_follow_the_leading_backend_selector(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inference = root / "cosmos_framework/inference"
+            inference.mkdir(parents=True)
+            (inference / "__main__.py").touch()
+            (inference / "runner.py").write_text("class InferenceArgs:\n    native_only: bool", encoding="utf-8")
+            (inference / "diffusers.py").write_text(
+                'parser.add_argument("--backend")\n'
+                'parser.add_argument("--guidance-scale")\n'
+                'parser.add_argument("--future-option", "-f")\n',
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "python -m cosmos_framework.inference --backend diffusers \\\n"
+                "  --guidance-scale 4 --future-option x && echo --ignored\n"
+                "python -m cosmos_framework.inference --backend=diffusers -f x --guidance-scale=4\n"
+                "python -m cosmos_framework.inference --native_only\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(list(check_docs_and_imports.scan_repo(root)), [])
+            check = check_docs_and_imports._make_cli_checker(root)
+            module = "cosmos_framework.inference"
+            self.assertEqual(
+                check(module, "--backend diffusers --guidance_scale 4 --native-only --typo -- --ignored"),
+                {"--guidance_scale", "--native-only", "--typo"},
+            )
+            self.assertEqual(check(module, "--guidance-scale 4"), {"--guidance-scale"})
+            self.assertEqual(check(module, "--native-only --backend=diffusers -f x"), {"--backend", "-f"})
+            self.assertEqual(check(module, "--backend typo -f x"), {"--backend", "-f"})
+            self.assertEqual(
+                check("cosmos_framework.scripts.inference", "--backend diffusers -f x"), {"--backend", "-f"}
+            )
+            self.assertEqual(check(module, "--backend=diffusers --bad 'unfinished"), {"--bad"})
+
     def test_cli_flags_follow_declared_training_and_inference_schemas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

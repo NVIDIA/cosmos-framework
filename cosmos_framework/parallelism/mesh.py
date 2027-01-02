@@ -7,10 +7,11 @@ Topology
 --------
 - ``dp_replicate * dp_shard == world_size`` — the dp dims partition all ranks
   for non-MoE parameters.
-- ``dp_shard_with_ep * ep == world_size`` — when expert parallelism is active
-  (``ep > 1``), MoE expert parameters use a separate mesh over the same
-  ranks: experts are sharded on the ``ep`` axis and FSDP-sharded on the
-  ``dp_shard_with_ep`` axis.
+- ``dp_replicate_with_ep * dp_shard_with_ep * ep == world_size`` — when expert
+  parallelism is active (``ep > 1``), MoE expert parameters use a separate mesh
+  over the same ranks: experts are sharded on the ``ep`` axis, FSDP-sharded on
+  the ``dp_shard_with_ep`` axis and replicated (HSDP) on the
+  ``dp_replicate_with_ep`` axis.
 - ``cp`` (context parallel) and ``cfgp`` (CFG parallel) are *overlay* axes:
   they do NOT consume DP or MoE rank slots.  ``cfgp * cp`` must divide
   ``world_size`` so the overlay grid is well-formed, but the same rank may
@@ -23,8 +24,9 @@ Mesh              Shape / dims
 ================  ===========================================================
 ``dp_mesh``       2-D ``(dp_replicate, dp_shard)`` for FSDP/HSDP on non-MoE
                   parameters
-``moe_mesh``      2-D ``(dp_shard, ep)`` for expert parallelism + FSDP on MoE
-                  parameters (only when ``ep > 1``)
+``moe_mesh``      2-D ``(dp_shard, ep)``, or 3-D ``(dp_replicate, dp_shard, ep)``
+                  when ``dp_replicate_with_ep > 1``, for expert parallelism +
+                  FSDP/HSDP on MoE parameters (only when ``ep > 1``)
 ``cp_mesh``       1-D, size ``cp``    (context parallelism)
 ``cfgp_mesh``     1-D, size ``cfgp``  (CFG parallelism, inference-only)
 ================  ===========================================================
@@ -62,7 +64,7 @@ class ParallelDims:
     DeviceMeshes.  ``cp`` and ``cfgp`` are overlay axes that share rank slots
     with dp; the invariant ``dp_replicate * dp_shard == world_size`` always
     holds, regardless of cp/cfgp.  When ``ep > 1``, an independent mesh
-    ``dp_shard_with_ep * ep == world_size`` is also enforced for MoE
+    ``dp_replicate_with_ep * dp_shard_with_ep * ep == world_size`` is also enforced for MoE
     parameters — both meshes cover the same set of ranks but in
     different shapes.
 
@@ -75,7 +77,11 @@ class ParallelDims:
                                ``world_size // dp_shard``.
         dp_shard_with_ep:      FSDP shard size for MoE expert parameters when
                                EP is active.  Pass ``-1`` to auto-infer to
-                               ``world_size // ep``.  Ignored when ``ep == 1``.
+                               ``world_size // (ep * dp_replicate_with_ep)``.  Ignored
+                               when ``ep == 1``.
+        dp_replicate_with_ep:  HSDP replicate size for MoE expert parameters when EP is
+                               active (``1``, the default, keeps them FSDP-only).
+                               Ignored when ``ep == 1``.
         ep:                    Expert parallel size (``1`` to disable).  Shards
                                MoE expert weights across ``ep`` ranks; the
                                remaining FSDP shard happens on
@@ -115,6 +121,7 @@ class ParallelDims:
     dp_shard: int = -1
     dp_replicate: int = -1
     dp_shard_with_ep: int = -1
+    dp_replicate_with_ep: int = 1
     ep: int = 1
     cp: int = 1
     cfgp: int = 1
@@ -187,18 +194,19 @@ class ParallelDims:
                 f"{self.world_size} // {self.dp_shard} = {self.dp_replicate}"
             )
 
-        # --- dp_shard_with_ep auto-infer (only relevant when EP is on) ---
-        # The MoE partition `dp_shard_with_ep × ep == world_size` is independent
-        # of the non-MoE partition `dp_replicate × dp_shard`; the two meshes
+        # --- dp_shard_with_ep / dp_replicate_with_ep auto-infer (only relevant when EP is on) ---
+        # The MoE partition `dp_replicate_with_ep × dp_shard_with_ep × ep == world_size` is
+        # independent of the non-MoE partition `dp_replicate × dp_shard`; the two meshes
         # cover the same ranks but in different shapes.
         if self.ep > 1:
             assert self.dp_shard_with_ep == -1 or self.dp_shard_with_ep >= 1, "dp_shard_with_ep must be -1 or >=1."
+            assert self.dp_replicate_with_ep >= 1, "dp_replicate_with_ep must be >=1."
             if self.dp_shard_with_ep < 0:
-                self.dp_shard_with_ep = self.world_size // self.ep
-                log.info(
-                    f"dp_shard_with_ep auto-inferred to world_size // ep = "
-                    f"{self.world_size} // {self.ep} = {self.dp_shard_with_ep}"
-                )
+                self.dp_shard_with_ep = self.world_size // (self.ep * self.dp_replicate_with_ep)
+            log.info(
+                f"Expert mesh: dp_replicate_with_ep={self.dp_replicate_with_ep}, "
+                f"dp_shard_with_ep={self.dp_shard_with_ep}, ep={self.ep}"
+            )
 
         # --- partition checks ---
         rest = self.world_size // (self.cfgp * self.cp)
@@ -213,10 +221,12 @@ class ParallelDims:
                 f"dp_shard({self.dp_shard}) != WORLD_SIZE({self.world_size})"
             )
         if self.ep > 1:
-            if self.dp_shard_with_ep * self.ep != self.world_size:
+            if self.dp_replicate_with_ep * self.dp_shard_with_ep * self.ep != self.world_size:
                 raise ValueError(
-                    f"Invalid parallel dims: dp_shard_with_ep({self.dp_shard_with_ep}) * "
-                    f"ep({self.ep}) != WORLD_SIZE({self.world_size})"
+                    f"Invalid parallel dims: dp_replicate_with_ep({self.dp_replicate_with_ep}) * "
+                    f"dp_shard_with_ep({self.dp_shard_with_ep}) * ep({self.ep}) != WORLD_SIZE({self.world_size}). "
+                    "Set expert_data_parallel_replicate_degree and expert_data_parallel_shard_degree (defaults 1 "
+                    "and -1) for this topology: values from a training config may not fit an inference launch."
                 )
             # Expert FSDP uses the world-wide MoE mesh, even when dense FSDP is
             # replica-local. Independent samples can execute different forward counts.
@@ -283,15 +293,15 @@ class ParallelDims:
 
         # MoE mesh: (dp_shard, ep) — expert weights are Shard(0) on "ep",
         # then FSDP Shard(2) (input features) on "dp_shard".  Note this "dp_shard" axis is
-        # `dp_shard_with_ep` (= world_size / ep), distinct from the non-MoE
-        # `dp_shard` axis above; the two meshes are independent partitions
-        # of the same world.
+        # `dp_shard_with_ep`, distinct from the non-MoE `dp_shard` axis above; the two
+        # meshes are independent partitions of the same world. A real expert replicate
+        # axis adds an outer "dp_replicate" (HSDP); without one the mesh stays 2-D, so
+        # existing runs keep their layout and mesh-dim names.
         if self.ep_enabled:
-            self._meshes["moe"] = self._build_mesh(
-                device_type,
-                dims=[self.dp_shard_with_ep, self.ep],
-                names=["dp_shard", "ep"],
-            )
+            dims, names = [self.dp_shard_with_ep, self.ep], ["dp_shard", "ep"]
+            if self.dp_replicate_with_ep > 1:
+                dims, names = [self.dp_replicate_with_ep, *dims], ["dp_replicate", *names]
+            self._meshes["moe"] = self._build_mesh(device_type, dims=dims, names=names)
         if self.lb_enabled:
             # A separate mesh, not folded into the cp/cfgp overlay: lb groups ranks for a
             # one-off data exchange unrelated to how the packed sequence is sharded, so it
@@ -334,9 +344,9 @@ class ParallelDims:
 
     @property
     def moe_mesh(self) -> "DeviceMesh | None":
-        """2-D ``(dp_shard, ep)`` mesh for MoE parameters, or None if EP is
-        not enabled.  Expert weights are ``Shard(0)`` on the ``ep`` axis and
-        FSDP-sharded on the ``dp_shard`` axis.
+        """``(dp_shard, ep)`` mesh for MoE parameters, with an outer ``dp_replicate`` axis
+        when ``dp_replicate_with_ep > 1``, or None if EP is not enabled.  Expert weights are
+        ``Shard(0)`` on the ``ep`` axis and FSDP-sharded on the ``dp_shard`` axis.
         """
         return self._meshes.get("moe")
 

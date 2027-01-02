@@ -76,7 +76,7 @@ def test_combine_and_dispatch_backward_sum_each_tokens_top_k_rows_in_fp32(monkey
     monkeypatch.setattr(
         native,
         "_run_experts_grouped_mm",
-        lambda gate_up, down, rows, counts, scores, act_fn=None, grouped_gemm="torch": (
+        lambda gate_up, down, rows, counts, scores, act_fn=None, grouped_gemm="torch", lora=None: (
             (rows * scores.unsqueeze(-1)).to(rows.dtype)
         ),
     )

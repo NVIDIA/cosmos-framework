@@ -229,7 +229,7 @@ def test_cp_requires_exactly_one_declared_objective(
 @pytest.mark.parametrize("cp_enabled", [False, True])
 def test_cp_precedes_wrapping_and_cp1_does_not_configure_cp(cp_enabled: bool) -> None:
     order: list[str] = []
-    dims = MagicMock(cp_enabled=cp_enabled)
+    dims = MagicMock(cp_enabled=cp_enabled, ep_enabled=False)
     with (
         patch.object(parallelize_vlm, "apply_cp", side_effect=lambda *args, **kwargs: order.append("cp")),
         patch.object(parallelize_vlm, "apply_ac", side_effect=lambda *args, **kwargs: order.append("ac") or []),

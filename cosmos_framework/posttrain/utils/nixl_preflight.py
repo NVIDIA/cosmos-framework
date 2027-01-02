@@ -10,7 +10,7 @@ import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-# Keyed by (CUDA family, installed nixl version); each entry is exactly what one dependency group installs:
+# Keyed by (CUDA family, installed nixl version). The agentic ARM64 NIXL 1.6.0 image uses cu13.
 # cu12/1.3.2 is legacy-cu128 (its image installs NIXL outside the lock), cu13/1.3.2 is legacy-gr00t, and
 # cu13/1.4.1 is core and every overlay that includes it (core gets the locked cuda-python via FlashInfer).
 _RUNTIME_CONTRACTS: dict[tuple[str, str], tuple[dict[str, str], str]] = {
@@ -46,6 +46,18 @@ _RUNTIME_CONTRACTS: dict[tuple[str, str], tuple[dict[str, str], str]] = {
             "fastrlock": "0.8.3",
             "nixl": "1.4.1",
             "nixl-cu13": "1.4.1",
+            "ray": "2.56.1",
+        },
+        "13.",
+    ),
+    ("cu13", "1.6.0"): (
+        {
+            "cuda-bindings": "13.0.3",
+            "cuda-python": "13.0.3",
+            "cupy-cuda13x": "13.6.0",
+            "fastrlock": "0.8.3",
+            "nixl": "1.6.0",
+            "nixl-cu13": "1.6.0",
             "ray": "2.56.1",
         },
         "13.",

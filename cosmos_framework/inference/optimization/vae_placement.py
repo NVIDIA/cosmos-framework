@@ -11,6 +11,7 @@ from typing import Any
 import torch
 
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import note_vae_codec_device
 
 SPARE_GPU_MESSAGE = (
     "--use-separate-pipeline-vision-decode-gpu requires a spare visible local GPU on the same node as the decode-owning "
@@ -38,6 +39,19 @@ def check_spare_vision_gpu(cp_size: int, cfgp_size: int) -> int:
     return index
 
 
+# Local GPU indices where this process actually placed a vision codec (see ``place_vision_codec_on_spare_gpu``).
+_PLACED_VAE_DEVICE_INDICES: set[int] = set()
+
+
+def placed_vae_device_indices() -> tuple[int, ...]:
+    """Return the local GPU indices this process placed a vision codec on, sorted; empty when none was placed.
+
+    Callers that must wait for the codec's queued work (a timing scope, for example) use this record instead of
+    recomputing the placement rule, because a load route that never called the placement leaves it empty.
+    """
+    return tuple(sorted(_PLACED_VAE_DEVICE_INDICES))
+
+
 @dataclass(frozen=True)
 class VaePlacement:
     """Where an owner rank's codec went and the stream its decodes run on."""
@@ -60,6 +74,7 @@ def place_vision_codec_on_spare_gpu(
         inference = torch.device("cuda", torch.cuda.current_device())
     stream = torch.cuda.Stream(device=vae_device)
     codec.to(vae_device)
+    _PLACED_VAE_DEVICE_INDICES.add(index)
     original_encode = codec.encode
     original_decode = codec.decode
 
@@ -70,6 +85,8 @@ def place_vision_codec_on_spare_gpu(
     ) -> torch.Tensor:  # [...,C_latent,T_latent,H_latent,W_latent]
         # legacy: packages/cosmos3/cosmos3/inference.py:OmniInference encode_on_vae (a51298a600c): an explicit
         # tokenizer route is forwarded only when given, so the codec's own default route is unchanged otherwise.
+        # FLOP accounting: this call executes on the spare GPU (seen even if the codec fails before returning).
+        note_vae_codec_device("vae_encoder", vae_device)
         vae_video = video.to(device=vae_device, non_blocking=True)  # [...,C,T,H,W]
         if resolution is None:
             latent = original_encode(vae_video)  # [...,C_latent,T_latent,H_latent,W_latent]
@@ -79,6 +96,7 @@ def place_vision_codec_on_spare_gpu(
 
     def decode_on_vae(latent: torch.Tensor) -> torch.Tensor:
         # legacy: packages/cosmos3/cosmos3/inference.py:OmniInference._decode_vision_latent
+        note_vae_codec_device("vae_decoder", vae_device)
         vision_ready = torch.cuda.Event()
         torch.cuda.current_stream(device=latent.device).record_event(vision_ready)
         stream.wait_event(vision_ready)

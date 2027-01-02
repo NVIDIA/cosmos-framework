@@ -282,8 +282,11 @@ def build_sbatch_script(
     # a missing package requires a newer one, pip upgrades the image's locked Transformers to install it.
     # Ray is left out: installing its exact pin over another Ray is the step's purpose. awk, unlike grep, also
     # succeeds when nothing else is installed.
+    if wckey and not re.fullmatch(r"[A-Za-z0-9_.-]+", wckey):
+        raise ValueError("Invalid Slurm wckey")
+    step_key = f" --wckey={wckey}" if wckey else ""
     pip_step = (
-        f"if ! srun --overlap --ntasks-per-node=1 --container-name {cn} \\\n"
+        f"if ! srun{step_key} --overlap --ntasks-per-node=1 --container-name {cn} \\\n"
         f'  bash -c "{venv_prefix}${{POSTTRAIN_RUNTIME_ENV:+$POSTTRAIN_RUNTIME_ENV; }}set -o pipefail && '
         "pins=\\$(mktemp) && pip list --format=freeze | awk 'tolower(\\$0) !~ /^ray==/' > \\$pins && "
         "pip install --no-cache-dir -c \\$pins 'ray[default]==2.56.1' transformers accelerate\"; then\n"
@@ -299,7 +302,7 @@ def build_sbatch_script(
     # (and requeued) repeatedly while higher-priority work sweeps the nodes.
     wckey_line = f"#SBATCH --wckey={wckey}\n" if wckey else ""
     failed_import_action = (
-        f'srun --ntasks-per-node=1 bash -c "enroot remove -f pyxis_\\${{SLURM_JOB_ID}}_{cn} >/dev/null 2>&1; true"'
+        f'srun{step_key} --ntasks-per-node=1 bash -c "enroot remove -f pyxis_\\${{SLURM_JOB_ID}}_{cn} >/dev/null 2>&1; true"'
         if cleanup_failed_container
         else 'echo "ERROR: container import failed; retained partial rootfs for diagnosis" >&2; exit 1'
     )
@@ -316,6 +319,7 @@ def build_sbatch_script(
 set -uo pipefail
 umask 077
 {host_path_export}
+export POSTTRAIN_STEP_WCKEY={shlex.quote(wckey)}
 {signal_path_timeout_export}
 # Apply literal environment values inside the container, after image/venv defaults.
 export POSTTRAIN_CONTAINER_IMAGE={img}
@@ -348,7 +352,7 @@ trap 'rm -rf "$POSTTRAIN_SIGNAL_PROBE_DIR"' EXIT
 import_ok=0
 if [ {int(ray_owns_container)} = 0 ]; then
 for attempt in 1 2 3; do
-  if srun --ntasks-per-node=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
+  if srun{step_key} --ntasks-per-node=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
        --container-name {cn} --container-workdir {workdir} true; then import_ok=1; break; fi
   echo "WARN: container import attempt $attempt failed" >&2
   {failed_import_action}
@@ -360,7 +364,7 @@ done
 #     (probe, pip, the Ray launcher's run_in_container) inherits /lustre. A mount-less keep-alive here
 #     instead drops the mounts the moment step 1 exits, so attaches then fail with `cd: .../repository:
 #     No such file or directory`.
-srun --overlap --ntasks-per-node=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
+srun{step_key} --overlap --ntasks-per-node=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
   --container-name {cn} --container-workdir {workdir} sleep infinity &
 # WAIT until the container is attachable WITH its mounts on all nodes before the launcher's
 # `--overlap` steps run. The probe is attach-only (no --container-image) so it never starts a
@@ -370,7 +374,7 @@ srun --overlap --ntasks-per-node=1 --container-image {img} --container-mounts {m
 # 2026-09-30).
 ready=0
 for i in $(seq 1 60); do
-  if srun --overlap --ntasks-per-node=1 --container-name {cn} {mount_probe} >/dev/null 2>&1; then ready=1; break; fi
+  if srun{step_key} --overlap --ntasks-per-node=1 --container-name {cn} {mount_probe} >/dev/null 2>&1; then ready=1; break; fi
   sleep 5
 done
 [ "$ready" = 1 ] || {{ echo "ERROR: container not ready with its mounts on all nodes" >&2; exit 1; }}

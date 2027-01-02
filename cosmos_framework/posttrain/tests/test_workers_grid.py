@@ -413,6 +413,75 @@ def test_spawn_grid_hands_every_actor_the_filtered_path_in_its_runtime_env_and_c
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_spawn_grid_isolates_compiler_caches_per_actor(ray_cluster: None, tmp_path: Path) -> None:
+    """Identical cache keys must land in different directories, even before role setup."""
+    from cosmos_framework.posttrain.workers.ray import _isolate_compiler_caches
+
+    def paths() -> tuple[Path, Path]:
+        return Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]), Path(os.environ["TRITON_CACHE_DIR"])
+
+    def probe(_host: Any) -> tuple[Path, Path, Path]:
+        from torch._inductor.async_compile import AsyncCompile
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime.cache_dir_utils import triton_cache_dir
+
+        def write() -> tuple[Path, Path]:
+            _, filename = PyCodeCache.write("def run(x): return x + 1\n")
+            return Path(filename), Path(triton_cache_dir(0))
+
+        filename, target = AsyncCompile.submit(write).result()
+        inductor, triton = paths()
+        assert target == triton
+        assert filename.is_relative_to(inductor) and filename.is_file()
+        return inductor, triton, filename
+
+    root = tmp_path / "shared"
+    env = {
+        "TORCHINDUCTOR_CACHE_DIR": str(root),
+        "TRITON_CACHE_DIR": str(root),
+        "TORCHINDUCTOR_COMPILE_THREADS": "2",
+        "TORCH_WARM_POOL": "0",
+    }
+    driver = {key: os.getenv(key) for key in env}
+    assert _isolate_compiler_caches() is None
+    grids = []
+    try:
+        node = tmp_path / "posttrain-42"
+        node.mkdir()
+        for name in ("a/b", "a_b", "a_b", "node-cache"):
+            actor_env = dict(env)
+            if name == "node-cache":
+                actor_env.update(POSTTRAIN_NODE_CACHE_ROOT=str(node), POSTTRAIN_CACHE_FS="ext4")
+            grids.append(
+                spawn_grid(
+                    dict,
+                    replicas=1,
+                    ranks=1,
+                    group_id=name,
+                    gpu_request=0,
+                    threshold=0,
+                    materialize_names=(),
+                    env_vars=actor_env,
+                    run_setup=False,
+                )
+            )
+        cells = [grid[(0, 0)] for grid in grids]
+        before = ray.get([host.run.remote(probe, host) for _, host in cells])
+        directories = [path for inductor, triton, _ in before for path in (inductor, triton)]
+        assert all(path.parent == root and path.is_dir() for path in directories[:-2])
+        assert all(path.parent.parent == node and path.is_dir() for path in directories[-2:])
+        assert directories[-2].parent == directories[-1].parent
+        assert len(set(directories)) == 2 * len(cells)
+        ray.get([host.run_setup.remote(dict, store_id=sid) for sid, host in cells])
+        ray.get([host.run_setup.remote(dict) for _, host in cells])
+        assert ray.get([host.run.remote(probe, host) for _, host in cells]) == before
+        assert {key: os.getenv(key) for key in env} == driver
+    finally:
+        kill_ray_resources(*grids)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_grid_fanout_identity_alignment_and_dp_reduce(ray_cluster: None):
     grid = None
     try:

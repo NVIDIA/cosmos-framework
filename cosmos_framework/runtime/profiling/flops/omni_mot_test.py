@@ -1,22 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-import sys
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
-
-# Mock heavy external deps before importing any flops module.
-for _mod in ["torch", "torch.distributed", "loguru", "loguru._logger"]:
-    sys.modules.setdefault(_mod, MagicMock())
-_mock_log = MagicMock()
-_mock_utils = MagicMock()
-_mock_utils.log = _mock_log
-sys.modules.setdefault("cosmos_framework", MagicMock())
-sys.modules.setdefault("cosmos_framework.runtime.logging", _mock_utils)
-sys.modules.setdefault("cosmos_framework.runtime.logging.log", _mock_log)
 
 from cosmos_framework.runtime.profiling.flops.omni_mot import (
     OmniMoTModelDescriptor,
@@ -25,6 +13,7 @@ from cosmos_framework.runtime.profiling.flops.omni_mot import (
     compute_omni_mot_flops_per_batch,
     get_omni_mot_model_descriptor,
 )
+from cosmos_framework.runtime.profiling.flops.primitives import compute_linear_flops
 from cosmos_framework.runtime.profiling.flops.qwen3_vl import (
     compute_attention_flops,
     compute_layernorm_flops,
@@ -33,6 +22,8 @@ from cosmos_framework.runtime.profiling.flops.qwen3_vl import (
     compute_qwen3vl_flops_from_config,
     compute_text_decoder_flops,
 )
+
+pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 # ---------------------------------------------------------------------------
 # Shared tiny config: D=8, 1 layer, 2 Q-heads, 2 KV-heads, head_dim=4
@@ -112,6 +103,42 @@ def test_per_sample_attn_flops() -> None:
     )
     assert und_attn == Decimal(4 * n * d * (4 * 4 + 3 * 3))
     assert gen_attn == Decimal(4 * n * d * (4 * (4 + 4) + 2 * (3 + 2)))
+
+
+@pytest.mark.L0
+def test_a_lone_full_generation_split_attends_over_itself_and_is_not_zero_attention() -> None:
+    # ``skip_text_tokens`` (the text-free unconditional CFG branch) packs one generation split with no text split.
+    n, d = 2, 4
+    und_attn, gen_attn = _compute_per_sample_attn_flops(
+        n_heads=n, d_head=d, B=1, S_und=0, S_gen=5, split_lens=[5], attn_modes=["full"]
+    )
+    assert und_attn == Decimal(0)
+    assert gen_attn == Decimal(4 * n * d * 5 * 5)
+    # Mixed with a normal (text, generation) pair: both are counted.
+    und_attn, gen_attn = _compute_per_sample_attn_flops(
+        n_heads=n, d_head=d, B=1, S_und=3, S_gen=7, split_lens=[3, 2, 5], attn_modes=["causal", "full", "full"]
+    )
+    assert und_attn == Decimal(4 * n * d * 3 * 3)
+    assert gen_attn == Decimal(4 * n * d * (2 * (3 + 2) + 5 * 5))
+
+
+@pytest.mark.L0
+def test_text_free_generation_pack_counts_generator_attention_end_to_end() -> None:
+    breakdown: dict[str, Decimal] = {}
+    compute_omni_mot_flops_per_batch(
+        cfg=_mini_cfg(),
+        B=1,
+        text_tokens=0,
+        vision_tokens=6,
+        vision_gen=True,
+        backwardpass_ratio=0.0,
+        split_lens=[6],
+        attn_modes=["full"],
+        include_padding=False,
+        use_activation_checkpointing=False,
+        breakdown=breakdown,
+    )
+    assert breakdown["generator_attention"] > 0
 
 
 # ---------------------------------------------------------------------------
@@ -537,3 +564,226 @@ def test_shared_expert_is_included_in_frozen_und_backward_and_recomputation() ->
 
     assert frozen_und_delta == 3 * expected_forward_delta
     assert checkpointed_delta == 2 * expected_forward_delta
+
+
+# ---------------------------------------------------------------------------
+# Inference with cached understanding K/V (reasoner_kv_cached)
+# ---------------------------------------------------------------------------
+
+
+def _forward_flops(cfg: object, **kwargs: object) -> Decimal:
+    return compute_omni_mot_flops_per_batch(
+        cfg=cfg,  # type: ignore[arg-type]
+        B=1,
+        backwardpass_ratio=0.0,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.L0
+def test_und_kv_cached_counts_only_gen_work_and_gen_attention_to_cached_keys() -> None:
+    cfg = _mini_cfg()
+    text, gen = 6, 10
+    cached = _forward_flops(cfg, text_tokens=text, vision_tokens=gen, reasoner_kv_cached=True)
+    gen_only = _forward_flops(cfg, text_tokens=0, vision_tokens=gen)
+
+    # One layer, 2 heads, head_dim 4: QK^T + AV is 4*H*d per (query, key) pair; softmax adds 5*H.
+    attn_to_cached_keys = Decimal((4 * 2 * 4 + 5 * 2) * gen * text)
+    assert cached - gen_only == attn_to_cached_keys
+
+
+@pytest.mark.L0
+def test_und_kv_cached_is_cheaper_than_a_full_forward_but_keeps_cached_key_attention() -> None:
+    cfg = _mini_cfg()
+    full = _forward_flops(cfg, text_tokens=6, vision_tokens=10)
+    cached = _forward_flops(cfg, text_tokens=6, vision_tokens=10, reasoner_kv_cached=True)
+    no_text = _forward_flops(cfg, text_tokens=0, vision_tokens=10)
+    assert no_text < cached < full
+
+
+@pytest.mark.L0
+def test_und_kv_cached_packed_split_lens_match_uniform_single_sample() -> None:
+    cfg = _mini_cfg()
+    uniform = _forward_flops(cfg, text_tokens=6, vision_tokens=10, reasoner_kv_cached=True)
+    packed = _forward_flops(
+        cfg,
+        text_tokens=6,
+        vision_tokens=10,
+        split_lens=[6, 10],
+        attn_modes=["causal", "full"],
+        reasoner_kv_cached=True,
+    )
+    assert packed == uniform
+
+
+@pytest.mark.L0
+def test_und_kv_cached_drops_text_prediction_head() -> None:
+    cfg = _mini_cfg(predict_text_tokens=True)
+    with_head = _forward_flops(cfg, text_tokens=6, vision_tokens=10)
+    without_head = _forward_flops(_mini_cfg(predict_text_tokens=False), text_tokens=6, vision_tokens=10)
+    assert with_head > without_head
+    cached_with_head = _forward_flops(cfg, text_tokens=6, vision_tokens=10, reasoner_kv_cached=True)
+    cached_without_head = _forward_flops(
+        _mini_cfg(predict_text_tokens=False), text_tokens=6, vision_tokens=10, reasoner_kv_cached=True
+    )
+    assert cached_with_head == cached_without_head
+
+
+@pytest.mark.L0
+def test_und_kv_cached_rejects_backward_accounting() -> None:
+    with pytest.raises(ValueError, match="reasoner_kv_cached"):
+        compute_omni_mot_flops_per_batch(
+            cfg=_mini_cfg(), B=1, text_tokens=6, vision_tokens=10, backwardpass_ratio=2.0, reasoner_kv_cached=True
+        )
+
+
+@pytest.mark.L0
+def test_und_kv_cached_default_leaves_training_flops_unchanged() -> None:
+    cfg = _mini_cfg()
+    default = compute_omni_mot_flops_per_batch(cfg=cfg, B=1, text_tokens=6, vision_tokens=10)
+    explicit = compute_omni_mot_flops_per_batch(cfg=cfg, B=1, text_tokens=6, vision_tokens=10, reasoner_kv_cached=False)
+    assert default == explicit
+
+
+@pytest.mark.L0
+def test_local_projection_ownership_divides_projections_by_cp_but_not_timestep_mlp() -> None:
+    cfg = _mini_cfg()
+    patch_latent_dim = cfg.latent_patch_size**2 * cfg.latent_channel_size
+    projections = Decimal(4 * 10 * patch_latent_dim * cfg.hidden_size)
+    kwargs: dict[str, object] = dict(text_tokens=6, vision_tokens=10, context_parallel_size=4)
+    replicated = _forward_flops(cfg, **kwargs)
+    local = _forward_flops(cfg, local_projection_ownership=True, **kwargs)
+    assert replicated - local == projections * Decimal(3) / Decimal(4)
+
+
+@pytest.mark.L0
+def test_local_projection_ownership_is_a_no_op_without_context_parallelism() -> None:
+    cfg = _mini_cfg()
+    kwargs: dict[str, object] = dict(text_tokens=6, vision_tokens=10)
+    assert _forward_flops(cfg, local_projection_ownership=True, **kwargs) == _forward_flops(cfg, **kwargs)
+
+
+@pytest.mark.L0
+def test_local_projection_ownership_rejects_backward_accounting() -> None:
+    with pytest.raises(ValueError, match="local_projection_ownership"):
+        compute_omni_mot_flops_per_batch(
+            cfg=_mini_cfg(),
+            B=1,
+            text_tokens=6,
+            vision_tokens=10,
+            backwardpass_ratio=2.0,
+            context_parallel_size=2,
+            local_projection_ownership=True,
+        )
+
+
+@pytest.mark.L0
+def test_pred_tokens_charge_output_projection_only_for_noisy_rows() -> None:
+    cfg = _mini_cfg()
+    patch_latent_dim = cfg.latent_patch_size**2 * cfg.latent_channel_size
+    kwargs: dict[str, object] = dict(text_tokens=6, vision_tokens=10)
+    all_rows = _forward_flops(cfg, **kwargs)
+    noisy_only = _forward_flops(cfg, vision_pred_tokens=6, **kwargs)
+    # Four conditioning rows are not projected back to latents: 2 * D * patch_dim FLOPs per row.
+    assert all_rows - noisy_only == Decimal(2 * 4 * cfg.hidden_size * patch_latent_dim)
+    assert _forward_flops(cfg, vision_pred_tokens=10, **kwargs) == all_rows
+
+
+@pytest.mark.L0
+def test_pred_tokens_reject_backward_accounting() -> None:
+    with pytest.raises(ValueError, match="pred_tokens"):
+        compute_omni_mot_flops_per_batch(
+            cfg=_mini_cfg(), B=1, text_tokens=6, vision_tokens=10, backwardpass_ratio=2.0, vision_pred_tokens=6
+        )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("reasoner_kv_cached", [False, True])
+@pytest.mark.parametrize("context_parallel_size", [1, 2])
+def test_breakdown_sums_to_the_forward_total_and_leaves_it_unchanged(
+    reasoner_kv_cached: bool, context_parallel_size: int
+) -> None:
+    cfg = _mini_cfg(
+        num_hidden_layers=2,
+        use_moe=True,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=8,
+        predict_text_tokens=True,
+        gen_moe_shared_expert=True,
+        gen_moe_top_k=1,
+    )
+    kwargs: dict[str, object] = dict(
+        text_tokens=6,
+        vision_tokens=10,
+        vision_pred_tokens=8,
+        reasoner_kv_cached=reasoner_kv_cached,
+        context_parallel_size=context_parallel_size,
+        local_projection_ownership=True,
+    )
+    breakdown: dict[str, Decimal] = {}
+    total = _forward_flops(cfg, breakdown=breakdown, **kwargs)
+
+    assert total == _forward_flops(cfg, **kwargs)
+    assert set(breakdown) == {"reasoner", "generator_gemm", "generator_attention", "generator_norms"}
+    assert sum(breakdown.values()) == total
+    # Cached text K/V: the reasoner pathway computes nothing; the generation tokens still attend to it.
+    assert (breakdown["reasoner"] == 0) == reasoner_kv_cached
+    assert breakdown["generator_attention"] > 0
+
+
+@pytest.mark.L0
+def test_breakdown_rejects_backward_accounting() -> None:
+    with pytest.raises(ValueError, match="breakdown"):
+        compute_omni_mot_flops_per_batch(
+            cfg=_mini_cfg(), B=1, text_tokens=6, vision_tokens=10, backwardpass_ratio=2.0, breakdown={}
+        )
+
+
+@pytest.mark.L0
+def test_generator_kv_heads_change_only_the_generator_projections_and_k_norm() -> None:
+    wide: dict[str, object] = dict(num_attention_heads=64, num_key_value_heads=4)
+    text_only = _mini_cfg(**wide)
+    generator_wide = _mini_cfg(gen_num_key_value_heads=64, **wide)
+    kwargs: dict[str, object] = dict(text_tokens=6, vision_tokens=10)
+
+    assert text_only.gen_kv_heads == 4  # unset follows the text count
+    assert _forward_flops(_mini_cfg(gen_num_key_value_heads=4, **wide), **kwargs) == _forward_flops(text_only, **kwargs)
+
+    d_model, d_head, gen_rows = text_only.hidden_size, text_only.head_dim, 10
+    extra_kv_dim = (64 - 4) * d_head
+    expected = 2 * compute_linear_flops(d_model, extra_kv_dim, gen_rows, has_bias=False) + (
+        compute_layernorm_flops(gen_rows * 64, d_head) - compute_layernorm_flops(gen_rows * 4, d_head)
+    )
+    assert _forward_flops(generator_wide, **kwargs) - _forward_flops(text_only, **kwargs) == Decimal(expected)
+
+
+def test_timestep_embedding_rows_replace_the_one_row_per_modality_count_and_split_across_context_parallel() -> None:
+    cfg = _mini_cfg()
+    per_row = Decimal(
+        2 * cfg.frequency_embedding_size * cfg.hidden_size + 2 * cfg.hidden_size * cfg.hidden_size  # type: ignore[attr-defined]
+    )
+    kwargs: dict[str, object] = dict(
+        B=1,
+        text_tokens=4,
+        vision_tokens=8,
+        backwardpass_ratio=0.0,
+        local_projection_ownership=True,
+    )
+
+    shared = compute_omni_mot_flops_per_batch(cfg, **kwargs)  # type: ignore[arg-type]
+    explicit_one_rank = compute_omni_mot_flops_per_batch(cfg, timestep_embedding_rows=8, **kwargs)  # type: ignore[arg-type]
+    explicit_four_ranks = compute_omni_mot_flops_per_batch(  # type: ignore[arg-type]
+        cfg, timestep_embedding_rows=8, context_parallel_size=4, **kwargs
+    )
+    four_ranks_shared = compute_omni_mot_flops_per_batch(cfg, context_parallel_size=4, **kwargs)  # type: ignore[arg-type]
+
+    # One vision modality: the default charges one timestep row.
+    assert explicit_one_rank - shared == (8 - 1) * per_row
+    # Each of four ranks embeds the 8 / 4 rows it owns; the transformer shrinks the same way in both runs.
+    assert explicit_four_ranks - four_ranks_shared == (Decimal(8) / 4 - 1) * per_row
+
+
+def test_timestep_embedding_rows_are_rejected_for_a_training_estimate() -> None:
+    with pytest.raises(ValueError, match="inference-only"):
+        compute_omni_mot_flops_per_batch(_mini_cfg(), B=1, vision_tokens=4, timestep_embedding_rows=4)  # type: ignore[arg-type]

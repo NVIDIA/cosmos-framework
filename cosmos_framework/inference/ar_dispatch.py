@@ -21,6 +21,8 @@ content=, guardrail=)`` -> the files written (T3-shaped: ``vision.mp4``, ``contr
 from __future__ import annotations
 
 import importlib
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
@@ -61,6 +63,53 @@ def _driver_modules(*, multiview: bool = False, joint: bool = False) -> tuple[An
         raise ValueError(ar_requests.AR_DRIVER_ABSENT) from exc
 
 
+def _nested_scope(active: Callable[[], AbstractContextManager[Any]]) -> Callable[[], AbstractContextManager[Any]]:
+    """Return ``active`` as a scope that enters and leaves it only at the outermost level.
+
+    ``active`` may end with a device barrier. Inner scopes would add one barrier per yielded latent frame and per decode
+    call inside the measured window, so only the outermost scope enters ``active``.
+    """
+    depth = 0
+
+    @contextmanager
+    def scope() -> Iterator[None]:
+        nonlocal depth
+        depth += 1
+        try:
+            if depth == 1:
+                with active():
+                    yield
+            else:
+                yield
+        finally:
+            depth -= 1
+
+    return scope
+
+
+def _active_frames(
+    frames: Iterable[Any], active: Callable[[], AbstractContextManager[Any]]
+) -> Generator[Any, None, None]:
+    """Yield ``frames`` inside one ``active`` scope that stays open from the first frame to the last.
+
+    The writers decode each frame while they consume the iterator, and write files only after it is exhausted, so one
+    scope per iterator covers generation and decoding (a single barrier at its end, none per frame) and leaves the
+    writing outside.
+    """
+    with active():
+        yield from frames
+
+
+def _active_call(function: Callable[..., Any], active: Callable[[], AbstractContextManager[Any]]) -> Callable[..., Any]:
+    """Return ``function`` run inside ``active``."""
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        with active():
+            return function(*args, **kwargs)
+
+    return call
+
+
 def run_autoregressive_sample(
     sample: Any,
     *,
@@ -72,6 +121,7 @@ def run_autoregressive_sample(
     seed: int,
     saving: bool,
     timer: Callable[[str], Any],
+    active: Callable[[], AbstractContextManager[Any]] | None = None,
     debug: bool = False,
     video_guardrail: Callable[[torch.Tensor], torch.Tensor] | None = None,
     conditioning_image: torch.Tensor | None = None,
@@ -83,6 +133,9 @@ def run_autoregressive_sample(
     negative_caption: str | None = None,
 ) -> SampleOutputs:
     """Admit the sample, run the driver, and return the receipt the inferencer records for it.
+
+    ``active`` opens an inference-active scope (goodput). It encloses the model iterator and the decode calls only,
+    never the writer, the guardrails or the saving that ``ar_outputs.run`` does between them.
 
     ``debug`` is the run's ``--debug`` (the writer dumps ``output.*`` per frame like the bidirectional save block);
     ``video_guardrail`` is the inferencer's video guardrail bound to its runners and label (None when ``--guardrails`` is
@@ -138,6 +191,8 @@ def run_autoregressive_sample(
     # Theirs defaults to the Wan range, so only another decoder's (--use-taehv-super-decoder) is forwarded.
     output_range = decoded_vision_range(pipeline)
     range_keywords = {} if output_range == "[-1,1]" else {"output_range": output_range}
+    scope = _nested_scope(active if active is not None else nullcontext)
+    decode = _active_call(pipeline.decode, scope)
     content: dict[str, Any] = {}  # the receipt dict; the Transfer writer adds the T1c transfer_geometry keys (D-T4-18)
     # G13: the caller enters the cached causal decoder around the whole generation, as the original call sites did
     # (transfer.py:1408, inference.py:4194 `with model.tokenizer_vision_gen.use_cached_decoder():`) -- not the driver, not
@@ -155,14 +210,15 @@ def run_autoregressive_sample(
         # belongs to ``generate_rgb_chunk``'s streaming RGB decode only. A shared scope made views 1-6 differ (view 0 bit-equal).
         lidar = request.multiview.lidar
         with timer("OmniMoTModel.generate_joint_samples_from_batch_autoregressive"):
-            joint_sample = ar_video.sample_joint_ar_video(request, executor=executor, pipeline=pipeline)
+            with scope():
+                joint_sample = ar_video.sample_joint_ar_video(request, executor=executor, pipeline=pipeline)
             files = ar_outputs.run(
                 request,
                 vision_latent=joint_sample.vision_latent,
                 lidar_latent=joint_sample.lidar_latent,
                 lidar_control=joint_sample.lidar_control,
-                decode=pipeline.decode,
-                decode_lidar=pipeline.decode_lidar,
+                decode=decode,
+                decode_lidar=_active_call(pipeline.decode_lidar, scope),
                 range_projection=lidar.range_projection,
                 lidar_fps=float(lidar.lidar_fps),
                 writer=saving,
@@ -204,24 +260,40 @@ def run_autoregressive_sample(
                 multiview=entries,
             )
 
-        with timer("OmniMoTModel.generate_samples_from_batch"):
-            files = chunking.run_caption_chunks(
-                sample,
-                multiview,
-                admit=admit_chunk,
-                iter_frames=lambda chunk_request: ar_video.iter_ar_video(
+        opened: list[Generator[Any, None, None]] = []
+
+        def chunk_frames(chunk_request: Any) -> Generator[Any, None, None]:
+            frames = _active_frames(
+                ar_video.iter_ar_video(
                     chunk_request, executor=executor, pipeline=pipeline, control=None, on_clean_vision_chunk=None
                 ),
-                decode=pipeline.decode,
-                cached_decoder=pipeline.tokenizer_vision_gen.use_cached_decoder,
-                prompt_port=SimpleNamespace(input_caption_key=settings.input_caption_key),
-                device=executor.device,
-                writer=saving,
-                content=content,
-                run_text_guardrail=text_guardrail,
-                partitioner=getattr(pipeline, "replica_partitioner", None),
-                **range_keywords,
+                scope,
             )
+            opened.append(frames)
+            return frames
+
+        with timer("OmniMoTModel.generate_samples_from_batch"):
+            try:
+                files = chunking.run_caption_chunks(
+                    sample,
+                    multiview,
+                    admit=admit_chunk,
+                    iter_frames=chunk_frames,
+                    decode=decode,
+                    cached_decoder=pipeline.tokenizer_vision_gen.use_cached_decoder,
+                    prompt_port=SimpleNamespace(input_caption_key=settings.input_caption_key),
+                    device=executor.device,
+                    writer=saving,
+                    content=content,
+                    run_text_guardrail=text_guardrail,
+                    partitioner=getattr(pipeline, "replica_partitioner", None),
+                    **range_keywords,
+                )
+            finally:
+                # A consumer that failed leaves its iterator suspended inside the active scope, and the traceback keeps
+                # it alive: close it here so the failed interval ends now, with its device barrier.
+                for opened_frames in opened:
+                    opened_frames.close()
         return SampleOutputs(
             args=sample.model_dump(mode="json"),
             outputs=[SampleOutput(content=content, files=[Path(path) for path in files])],
@@ -257,40 +329,49 @@ def run_autoregressive_sample(
     with timer("OmniMoTModel.generate_samples_from_batch"), pipeline.tokenizer_vision_gen.use_cached_decoder():
         if supplied is not None:
             # legacy inference.py:4422-4434: the supplied batch runs the loop as the caller built it
-            frames = ar_video.iter_ar_video_from_batch(request, supplied.batch, executor=executor, pipeline=pipeline)
+            model_frames = ar_video.iter_ar_video_from_batch(
+                request, supplied.batch, executor=executor, pipeline=pipeline
+            )
         else:
-            frames = ar_video.iter_ar_video(
+            model_frames = ar_video.iter_ar_video(
                 request, executor=executor, pipeline=pipeline, control=control, on_clean_vision_chunk=None
             )
+        active_frames = _active_frames(model_frames, scope)
+        frames: Iterable[Any] = active_frames
         if benchmark is not None:
             frames = benchmark.observe(frames)
-        if multiview_kind:
-            # D's A4 writer peels the leading AR_MULTIVIEW_META_KEY payload itself (caption chunks, prompt schedule); the
-            # cached-decoder scope stays here; per-view videos + the sample / caption_chunks / rolling_prompt jsons (B's oracle set).
-            # Row 11 (retirement item 1): legacy's streaming RGB decode shards the camera views over the replica partitioner
-            # (inference_simulation.py:215 ``getattr(model, "replica_partitioner", None)``: rank r decodes views r, r + cp, ...);
-            # without it every rank decoded all views and the cp output reproduced the single-rank bytes (A3 F2).
-            files = ar_outputs.run(
-                request,
-                frames=frames,
-                decode=pipeline.decode,
-                writer=saving,
-                content=content,
-                run_text_guardrail=text_guardrail,
-                partitioner=getattr(pipeline, "replica_partitioner", None),
-                **range_keywords,
-            )
-        else:
-            files = ar_outputs.run(
-                request,
-                frames=frames,
-                decode=pipeline.decode,
-                writer=saving,
-                debug=debug,
-                content=content,
-                guardrail=video_guardrail,
-                **range_keywords,
-            )
+        try:
+            if multiview_kind:
+                # D's A4 writer peels the leading AR_MULTIVIEW_META_KEY payload itself (caption chunks, prompt schedule); the
+                # cached-decoder scope stays here; per-view videos + the sample / caption_chunks / rolling_prompt jsons (B's oracle set).
+                # Row 11 (retirement item 1): legacy's streaming RGB decode shards the camera views over the replica partitioner
+                # (inference_simulation.py:215 ``getattr(model, "replica_partitioner", None)``: rank r decodes views r, r + cp, ...);
+                # without it every rank decoded all views and the cp output reproduced the single-rank bytes (A3 F2).
+                files = ar_outputs.run(
+                    request,
+                    frames=frames,
+                    decode=decode,
+                    writer=saving,
+                    content=content,
+                    run_text_guardrail=text_guardrail,
+                    partitioner=getattr(pipeline, "replica_partitioner", None),
+                    **range_keywords,
+                )
+            else:
+                files = ar_outputs.run(
+                    request,
+                    frames=frames,
+                    decode=decode,
+                    writer=saving,
+                    debug=debug,
+                    content=content,
+                    guardrail=video_guardrail,
+                    **range_keywords,
+                )
+        finally:
+            # A consumer that failed leaves the iterator suspended inside the active scope, and the traceback keeps it
+            # alive: close it here so the failed interval ends now, with its device barrier.
+            active_frames.close()
         if benchmark is not None:
             benchmark.finish()
     return SampleOutputs(

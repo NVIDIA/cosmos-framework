@@ -37,5 +37,6 @@ def qwen3_vl_context_parallel_spec(
         require_default_rope=True,
         keep_full_inputs=keep_full_inputs,
         fusion_module=None if keep_full_inputs else backbone,
+        vision_module=backbone,
         external_objective=external_objective,
     )

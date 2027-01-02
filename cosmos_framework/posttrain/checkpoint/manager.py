@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from cosmos_framework.posttrain.checkpoint.archive.parallel import start_parallel_archive
 from cosmos_framework.posttrain.checkpoint.archive.publisher import archive_checkpoint, publish_artifact
 from cosmos_framework.posttrain.checkpoint.io import REWRITE_MARKER, atomic_write_json, write_component_files
 from cosmos_framework.posttrain.checkpoint.io import update_latest as _update_latest
@@ -24,7 +25,6 @@ from cosmos_framework.posttrain.checkpoint.retention import (
 )
 from cosmos_framework.posttrain.checkpoint.store import CheckpointStore, build_checkpoint_store
 from cosmos_framework.posttrain.checkpoint.worker import (
-    join_pending_rank0,
     run_rank0_converged,
     start_background_write,
     wait_for_pending,
@@ -381,7 +381,7 @@ class CheckpointManager:
         # earlier control writer or upload of this process (the previous save's deferred tail, its retention and
         # upload in the background slot) is drained first, so it neither loses its input under the rewrite nor
         # recreates the witness after it was retired.
-        run_rank0_converged(join_pending_rank0, f"{context} previous control writer and upload")
+        wait_for_pending(f"{context} previous control writer and upload")
         run_rank0_converged(lambda: _retire_completion_witness(location), f"{context} completion witness")
         batch = getattr(self.store, "save_dcp_components", None)
         if callable(batch) and names:
@@ -624,7 +624,7 @@ class CheckpointManager:
         if duplicated:
             raise ValueError(f"checkpoint components {duplicated} were given both consolidated and DCP state")
         if not component_plan.is_full:
-            run_rank0_converged(join_pending_rank0, "checkpoint artifact write preparation")
+            wait_for_pending("checkpoint artifact write preparation")
             run_rank0_converged(
                 lambda: self.store.ensure_artifact_uncommitted(location),
                 "consolidated checkpoint artifact collision check",
@@ -713,7 +713,7 @@ class CheckpointManager:
         if component_plan.is_full and ("model" not in names or "optim" not in names):
             raise RuntimeError("DCP checkpoint requires model and optimizer components")
         control_names = sorted(name for name, state in selected_control.items() if state is not None)
-        run_rank0_converged(join_pending_rank0, "DCP checkpoint write preparation")
+        wait_for_pending("DCP checkpoint write preparation")
         self._finish_deferred_tail()  # the previous save's shards and tail are durable before this one begins
         location = run_rank_converged(
             lambda: self.save_location(iter_dir, component_plan),
@@ -760,6 +760,7 @@ class CheckpointManager:
             return location
         if not self.store.is_object_store:
             keep_optim_last, keep_model_last, upload = self._local_archive_retention_policy(publish)
+            rank_identical(bool(upload), "DCP archive enabled")
             controls = dict(selected_control)
 
             def stabilize_controls() -> None:
@@ -772,11 +773,9 @@ class CheckpointManager:
                 lambda deferred: save_components(
                     location,
                     controls,
-                    # DCP tensor writes are complete by the time this runs (immediately, or once a background
-                    # writer has reported). Only this immutable local tail can overlap training, independently
-                    # of the consolidated ``save_async`` setting; at a deferred commit the control files are
-                    # written synchronously (the credit needs them) and only retention/upload stay in the slot.
-                    async_write="policy" if deferred else bool(publish and async_safe_snapshot),
+                    # Finish the control files before sharing the archive inventory across hosts.
+                    # Only the archive/retention work then overlaps the next training step.
+                    async_write="policy" if deferred or upload else bool(publish and async_safe_snapshot),
                     keep_optim_last=keep_optim_last,
                     keep_model_last=keep_model_last,
                     upload=upload,
@@ -964,13 +963,14 @@ class CheckpointManager:
                 "object-store validation publication",
             )
             return
+        keep_optim_last, keep_model_last, upload = self._local_archive_retention_policy(publish=True)
         apply_local_validation_archive_retention(
             iter_dir,
             completed_trainer_state=completed_trainer_state,
             publication_record=publication_record,
-            keep_optim_last=self.keep_optim_last,
-            keep_model_last=self.keep_model_last,
-            upload=self.upload,
+            keep_optim_last=keep_optim_last,
+            keep_model_last=keep_model_last,
+            upload=upload,
         )
         self.replace_component(iter_dir, "trainer", completed_trainer_state)
 
@@ -1000,6 +1000,11 @@ def _retire_completion_witness(location: str) -> None:
     new shards with the previous attempt's trainer state. The tail of the rewrite writes the new one."""
     if location.startswith("s3://"):
         return
+    # A previous receipt cannot authorize pruning rewritten shards, even when sizes match.
+    try:
+        os.remove(os.path.join(location, ".uploaded"))
+    except FileNotFoundError:
+        pass
     witness = os.path.join(location, "trainer.pt")
     if os.path.isfile(witness):
         os.remove(witness)
@@ -1064,16 +1069,20 @@ def save_components(
     if not update_latest and (keep_optim_last > 0 or keep_model_last > 0 or upload is not None):
         raise ValueError("checkpoint staging cannot run retention or upload before atomic promotion")
 
-    run_rank0_converged(join_pending_rank0, "checkpoint write preparation")
+    wait_for_pending("checkpoint write preparation")
     if async_write == "policy":
-        run_rank0_converged(
-            lambda: _write_control_files(iter_dir, components, update_latest), "checkpoint control write"
+        written = broadcast_from_rank0(
+            lambda: _write_control_files(iter_dir, components, update_latest), context="checkpoint control write"
         )
+        if not written:
+            return
         if keep_optim_last > 0 or keep_model_last > 0 or upload is not None:
-            start_background_write(
-                _apply_local_archive_retention,
-                (iter_dir, keep_optim_last, keep_model_last, upload, False, None, None),
-                context="checkpoint archive/retention async launch",
+            apply_local_archive_retention(
+                iter_dir,
+                keep_optim_last=keep_optim_last,
+                keep_model_last=keep_model_last,
+                upload=upload,
+                async_archive_retention=True,
             )
         return
     args = (iter_dir, components, keep_optim_last, keep_model_last, upload, update_latest)
@@ -1099,7 +1108,6 @@ def _apply_local_archive_retention(
     optimizer_subdirs: tuple[str, ...] = ("",),
 ) -> None:
     """Apply archive and retention policy to an already-complete local checkpoint."""
-    root = os.path.dirname(os.path.abspath(iter_dir))
     if upload:
         try:
             archive_checkpoint(iter_dir, upload, overrides=archive_overrides, commit=archive_commit)
@@ -1113,6 +1121,17 @@ def _apply_local_archive_retention(
         # leave an older checkpoint neither resumable locally nor proven durable remotely.
         if not os.path.isfile(os.path.join(iter_dir, ".uploaded")):
             return
+    _prune_after_archive(iter_dir, keep_optim_last, keep_model_last, upload, optimizer_subdirs)
+
+
+def _prune_after_archive(
+    iter_dir: str,
+    keep_optim_last: int,
+    keep_model_last: int,
+    upload: dict[str, Any] | None,
+    optimizer_subdirs: tuple[str, ...],
+) -> None:
+    root = os.path.dirname(os.path.abspath(iter_dir))
     prune_local_optimizer_state(
         root,
         keep_optim_last,
@@ -1150,14 +1169,9 @@ def apply_local_archive_retention(
     ):
         raise ValueError("optimizer_subdirs must contain only canonical single-directory names or the empty root")
 
-    from cosmos_framework.posttrain.checkpoint.worker import (
-        join_pending_rank0,
-        run_rank0_converged,
-        start_background_write,
-    )
+    wait_for_pending("local checkpoint archive/retention preparation")
 
     def prepare() -> None:
-        join_pending_rank0()
         if not os.path.isdir(iter_dir):
             raise FileNotFoundError(f"cannot apply archive/retention to missing checkpoint {iter_dir!r}")
 
@@ -1173,6 +1187,12 @@ def apply_local_archive_retention(
         optimizer_subdirs,
     )
     if async_archive_retention:
+        if upload and start_parallel_archive(
+            iter_dir,
+            upload,
+            lambda: _prune_after_archive(iter_dir, keep_optim_last, keep_model_last, upload, optimizer_subdirs),
+        ):
+            return
         start_background_write(
             _apply_local_archive_retention,
             args,

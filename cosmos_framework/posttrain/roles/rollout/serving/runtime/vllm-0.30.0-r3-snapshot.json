@@ -1,0 +1,10 @@
+{
+  "vllm/v1/core/sched/scheduler.py": {
+    "original_sha256": "25ba7b328de0b056e1cd7f7252abe045d63dd9713da971c02d04257ac5a9ec13",
+    "patched_sha256": "46d874959cbe50705322c1097079ba81b8fc57719c5275f5e90b46164bb21da3"
+  },
+  "vllm/v1/engine/core.py": {
+    "original_sha256": "51932ccb67dd17a5881b7304cfd6d5c4469dcffe06ab61ccbf8c74e58e735461",
+    "patched_sha256": "37558de73848a9b2f5aec3d3893998fb5ab95cf490d2865d8015cc9a095abcb7"
+  }
+}

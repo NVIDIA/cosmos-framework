@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
 
@@ -28,18 +30,48 @@ def input_requests(trace: JsonObject) -> set[str]:
     return set(last.values()) | failed
 
 
-def training_input(data: JsonObject) -> JsonObject:
-    """The prompt and processed features consumed by load_segment, with portable media references."""
+def image_occurrences(data: JsonObject) -> Iterator[tuple[dict, dict]]:
+    """The same ordered image references drive both the RL input and the archive's payload inventory."""
+    # Session.begin materializes this list from the renderer's MediaOccurrence records.
+    for item in cast(list[dict], data["media"]):
+        if item["modality"] == "image":
+            decoded = item["artifacts"].get("decoded")
+            if not isinstance(decoded, dict):
+                raise ValueError("Missing decoded image for the strict vLLM teacher")
+            yield item, decoded
+
+
+def training_input(data: JsonObject, *, decoded_images: bool = False) -> JsonObject:
+    """The prompt, processed inputs and, only for teachers that reprocess them, decoded image pixels."""
     features = data["features"]
     if features is not None and features.get("kwargs_refs") is not None:
         features = {
             **features,
             "kwargs_refs": {
-                modality: [{**ref, "path": "media/" + Path(ref["path"]).name} for ref in refs]
+                modality: [
+                    {
+                        **ref,
+                        "path": "media/" + Path(ref["path"]).name,
+                    }
+                    if "tq" not in ref
+                    else ref
+                    for ref in refs
+                ]
                 for modality, refs in features["kwargs_refs"].items()
             },
         }
-    return {"token_ids": data["token_ids"], "features": features}
+    result = {"token_ids": data["token_ids"], "features": features}
+    if decoded_images:
+        result["media"] = [
+            {
+                "modality": "image",
+                "message_index": item["message_index"],
+                "part_index": item["part_index"],
+                "artifacts": {"decoded": ref if "tq" in ref else {**ref, "path": "media/" + Path(ref["path"]).name}},
+            }
+            for item, ref in image_occurrences(data)
+        ]
+    return result
 
 
 def training_segment(segment: JsonObject) -> JsonObject:

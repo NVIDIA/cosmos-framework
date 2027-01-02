@@ -7,12 +7,13 @@ import copy
 import inspect
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from numbers import Integral
 from types import MethodType
 from typing import TYPE_CHECKING, Any, TypeVar
 
+import attrs
 import torch
 import torch.nn as nn
 from accelerate import init_on_device
@@ -65,7 +66,9 @@ from cosmos_framework.trainer.pipelines.base import PipelineBase
 if TYPE_CHECKING:
     from cosmos_framework.compatibility.legacy.models.vlm_model import VLMModel
     from cosmos_framework.configs.base.defaults.reasoner import SoundUnderstandingConfig
-    from cosmos_framework.configs.base.defaults.reasoner_policy import VLMModelConfig
+    from cosmos_framework.configs.base.defaults.reasoner_policy import (
+        VLMModelConfig,
+    )
     from cosmos_framework.configs.core.config import CheckpointConfig
     from cosmos_framework.trainer.pipelines.reasoner.config import (
         ReasonerExecutorConfig,
@@ -209,6 +212,8 @@ def patch_reasoner_audio_forward(
 __all__ = ["patch_reasoner_audio_forward"]
 
 
+
+
 def build_hf_model(
     model_name_or_path: str,
     dtype: torch.dtype = torch.bfloat16,
@@ -228,6 +233,7 @@ def build_hf_model(
     fused_weighted_ce_chunk_size: int = 4096,
     normalize_loss_per_local_microbatch: bool = False,
     offline_kd: OfflineKDConfig | None = None,
+    context_parallel_size: int = 1,
 ) -> HFModel:
     self = HFModel(model_name_or_path, configured_model_name_or_path, sound_und, sound_und_config)
     if not isinstance(sound_und, bool):
@@ -444,6 +450,7 @@ def build_hf_model(
             self.model,
             self.fused_weighted_ce_spec(),
             offline_kd,
+            local_microbatch_mean=normalize_loss_per_local_microbatch,
             chunk_size=fused_weighted_ce_chunk_size,
             backend=fused_weighted_ce_backend,
             exponent=weighted_ce_exponent,
@@ -638,6 +645,7 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
         qwen3_vl_decoder_attention_max_padded_tokens=policy.qwen3_vl_decoder_attention_max_padded_tokens,
         normalize_loss_per_local_microbatch=_normalize_loss_per_local_microbatch(policy),
         offline_kd=offline_kd_config(policy),
+        context_parallel_size=config.parallelism.context_parallel_shard_degree,
     )
 
     from cosmos_framework.model.reasoner.qwen3_vl_compat import apply_qwen3_vl_patch_embed_compat
@@ -681,9 +689,6 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
     if policy.backbone.pretrained_weights.backbone_path:
         _get_overlay_config(hf_model.hf_config.model_type)
 
-    if config.parallelism.expert_parallel_shard_degree != 1:
-        raise ValueError("Expert parallelism is supported by the MoT pipeline, not the reasoner-only pipeline.")
-
     # ── c. Build ParallelDims + device mesh ──
     # Overlay-mesh design (see vfm/utils/parallelism.py): cp/cfgp do NOT
     # consume FSDP rank slots, so dp_replicate * dp_shard == world_size
@@ -696,11 +701,17 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
     if not torch.distributed.is_initialized():
         _dp_replicate = 1
 
+    # Expert parallelism shards the MoE experts over their own mesh (``ParallelDims.moe_mesh``), carved
+    # from the same ranks; ``parallelize`` applies it. Configs saved before the expert data-parallel degrees
+    # existed lack them, so fall back to their defaults as the MoT pipeline does.
     parallel_dims = ParallelDims(
         world_size=world_size,
         dp_shard=config.parallelism.data_parallel_shard_degree,
         dp_replicate=_dp_replicate,
         cp=config.parallelism.context_parallel_shard_degree,
+        ep=config.parallelism.expert_parallel_shard_degree,
+        dp_shard_with_ep=getattr(config.parallelism, "expert_data_parallel_shard_degree", -1),
+        dp_replicate_with_ep=getattr(config.parallelism, "expert_data_parallel_replicate_degree", 1),
         enable_inference_mode=False,
     )
 
@@ -786,12 +797,14 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
             safetensors_local_path = local_path
 
         base_skip_patterns = [r".*\.lora_[AB]\.weight"] if policy.lora_enabled else None
-        hf_model.load_weights(
-            checkpoint_path=safetensors_local_path,
-            credential_path=None,  # local path after download
-            parallel_dims=parallel_dims if torch.distributed.is_initialized() else None,
-            extra_skip_patterns=base_skip_patterns,
-        )
+
+        def load_base_weights(more_skip_patterns: list[str] | None = None) -> None:
+            hf_model.load_weights(
+                checkpoint_path=safetensors_local_path,
+                credential_path=None,  # local path after download
+                parallel_dims=parallel_dims if torch.distributed.is_initialized() else None,
+                extra_skip_patterns=(base_skip_patterns or []) + (more_skip_patterns or []) or None,
+            )
 
         # ── g.2. Optional LLM overlay (backbone.pretrained_weights) ──
         # Overlay the language tower with a separate LLM checkpoint.
@@ -802,21 +815,28 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
         # model.language_model.*, so no temp-dir remap is needed.
         # Mirrors legacy vlm/train.py:221-233 semantics.
         llm_path = policy.backbone.pretrained_weights.backbone_path
-
-        if llm_path:
-            overlay_skip_patterns, is_lm_key = _get_overlay_config(hf_model.hf_config.model_type)
-            llm_local_path = resolve_hf_model_path(
+        # Resolved before anything is loaded: switching Loop v2 on checks every checkpoint first.
+        llm_local_path = (
+            resolve_hf_model_path(
                 llm_path,
                 checkpoint.load_from_object_store.credentials,
                 checkpoint.load_from_object_store.bucket,
                 include_model_weights=True,
                 require_s3_exists=True,
             )
+            if llm_path
+            else None
+        )
+
+        def load_overlay_weights(more_skip_patterns: list[str] | None = None) -> None:
+            if llm_local_path is None:
+                return
+            overlay_skip_patterns, is_lm_key = _get_overlay_config(hf_model.hf_config.model_type)
             keys_loaded = hf_model.load_weights(
                 checkpoint_path=llm_local_path,
                 credential_path=None,
                 parallel_dims=parallel_dims if torch.distributed.is_initialized() else None,
-                extra_skip_patterns=overlay_skip_patterns + (base_skip_patterns or []),
+                extra_skip_patterns=overlay_skip_patterns + (base_skip_patterns or []) + (more_skip_patterns or []),
             )
             lm_loaded = {k for k in keys_loaded if is_lm_key(k)}
             if not lm_loaded:
@@ -827,6 +847,14 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
                     "VLM; check model-family / layer-count compatibility."
                 )
             log.info(f"VLMModel: overlaid {len(lm_loaded)} language-model params from {llm_path}")
+
+        def load_base_then_overlay(more_skip_patterns: list[str] | None = None) -> None:
+            load_base_weights(more_skip_patterns)
+            load_overlay_weights(more_skip_patterns)
+
+        loop_switch_on = False
+        if not loop_switch_on:
+            load_base_then_overlay()
 
     # ── h. Load the immutable standalone audio encoder artifact ──
     # This runs for both fresh starts and DCP resumes. On resume, DCP may
@@ -927,14 +955,13 @@ def initialize_reasoner_precision(self: "ReasonerPipeline", config: "ReasonerPip
 
 def validate_reasoner_fused_loss(config: "ReasonerPipelineConfig | VLMModelConfig") -> None:
     if _normalize_loss_per_local_microbatch(config.policy) and (
-        config.parallelism.context_parallel_shard_degree != 1
-        or not config.policy.enable_fused_weighted_ce
+        not config.policy.enable_fused_weighted_ce
         or config.policy.weighted_ce_exponent != 0
         or config.policy.normalize_weighted_ce_over_accumulation_window
         or config.lbl.coeff is not None
     ):
         raise ValueError(
-            "normalize_loss_per_local_microbatch requires CP1, fused token CE, "
+            "normalize_loss_per_local_microbatch requires fused token CE, "
             "no accumulation-window normalization and no auxiliary objective"
         )
     if config.policy.enable_fused_weighted_ce and not config.policy.use_weighted_ce:

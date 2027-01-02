@@ -99,6 +99,40 @@ def test_a_retract_publication_holds_new_calls_and_keeps_running_ones(agent_mode
 
 
 @pytest.mark.L1
+def test_a_session_whose_output_would_span_more_than_k_versions_ends_stale(
+    agent_model: AgentModel, tmp_path: Path
+) -> None:
+    async def run() -> None:
+        serving = {**RETRACT, "max_weight_version_span": 1}
+        async with proxy_harness(agent_model, tmp_path, weight_updates=True, serving=serving) as harness:
+            await harness.publish(3)
+            stale_id, stale = await harness.open("training")
+            _, quiet = await harness.open("training")
+            assert (await _call(harness, stale, stream=False)).status_code == 200  # output at v3
+            await harness.publish(4)
+            assert (await _call(harness, stale, stream=False)).status_code == 200  # span 1 == K: allowed
+            # A call held through the next publication is judged at the version it would run under.
+            await harness.suspend()
+            held = asyncio.create_task(_call(harness, stale, stream=False))
+            await asyncio.sleep(3 * RETRACT["admission_poll_interval"])
+            await harness.publish(5, suspended=True)
+            for refused in (await held, await _call(harness, stale, stream=True)):
+                error = refused.json()["error"]
+                assert refused.status_code == 400
+                assert (error["reason"], error["retryable"], error["committed"]) == ("staleness_aborted", False, False)
+            summary = await harness.summary(stale_id)
+            assert (summary["state"], summary["abort_reason"]) == ("ABORTED", "staleness_aborted")
+            # No recorded output yet: nothing to be stale against.
+            assert (await _call(harness, quiet, stream=False)).status_code == 200
+            await harness.action(stale_id, "seal")
+            trace = (await harness.trajectory(stale_id))["trace.json"]
+            assert trace["metadata"]["max_weight_version_span"] == 1 and len(trace["requests"]) == 2
+            assert harness.app.state.proxy.version_span_aborts == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.L1
 def test_a_failed_retract_publication_ends_its_calls_and_sessions(agent_model: AgentModel, tmp_path: Path) -> None:
     reason = "publication_failed"
 
@@ -295,6 +329,86 @@ def test_releasing_a_session_a_failed_publication_ended_cancels_its_stuck_calls(
     asyncio.run(run())
 
 
+@pytest.mark.L0
+def test_retract_initial_suspend_and_negotiate_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Initial v0 retract suspend leaves the deadline unarmed (no live sessions exist during TP shard
+    negotiation), a failed negotiate signals shared admission via ``fail()``, and an already-expired
+    live publication fails fast on the next ``apply`` call."""
+    from contextlib import closing
+    from unittest.mock import Mock
+
+    from cosmos_framework.posttrain.roles.rollout.serving.publication import WeightPublication
+
+    admission = admission_state(False, None)
+    hold_calls: list[None] = []
+    fail_calls: list[None] = []
+    past_deadline = False
+
+    async def close_session_gate() -> list[str]:
+        admission["open"] = False
+        return []
+
+    def hold_session_gate() -> None:
+        hold_calls.append(None)
+        admission["closed_at"] = time.monotonic()
+
+    def fail_session_gate() -> None:
+        fail_calls.append(None)
+        admission["open"] = False
+        admission["failed"] = True
+
+    proxy = SimpleNamespace(
+        admin_token="admin",
+        config=SimpleNamespace(
+            tokenizer_path="model",
+            tensor_parallel_size=2,
+            weight_update_mode="retract",
+            control_timeout=ServingConfig.control_timeout,
+            update_timeout=ServingConfig.update_timeout,
+            speculative_draft=ServingConfig.speculative_draft,
+            speculative_draft_unloaded=ServingConfig.speculative_draft_unloaded,
+        ),
+        pool=SimpleNamespace(urls=["http://engine"]),
+        admission=admission,
+        close_session_gate=close_session_gate,
+        hold_session_gate=hold_session_gate,
+        fail_session_gate=fail_session_gate,
+        publication_failure_of=lambda _state: "publication_timeout" if past_deadline else None,
+    )
+    plan = [[("w", (2, 2), "torch.float32")]]
+
+    async def run() -> None:
+        nonlocal past_deadline
+        with closing(WeightPublication(proxy, "private")) as pub:  # type: ignore[arg-type]
+            replica = pub.replicas[0]
+            monkeypatch.setattr(replica.engine, "pause", Mock())
+            # 1) Initial suspend (weight_version is None): no live sessions exist, so closed_at stays None.
+            await pub.suspend(None)
+            assert not hold_calls and admission["closed_at"] is None
+            # 2) Failed negotiate under retract calls self.fail() -> fail_session_gate() immediately.
+            pub.plan = plan
+            monkeypatch.setattr(replica.engine, "rpc", Mock(side_effect=RuntimeError("trace crashed")))
+            with pytest.raises(RuntimeError, match="trace crashed"):
+                await pub.apply(0, "negotiate", {"fence": pub.fence, "plan": plan, "gpu_uuids": ["g0", "g1"]})
+            assert pub.phase == replica.phase == "failed"
+            assert len(fail_calls) == 1 and admission["failed"] is True
+
+        # 3) Live suspend (weight_version is committed) arms the deadline, and apply fails fast past it.
+        admission.update(admission_state(True, 3))
+        hold_calls.clear()
+        fail_calls.clear()
+        with closing(WeightPublication(proxy, "private")) as pub:  # type: ignore[arg-type]
+            monkeypatch.setattr(pub.replicas[0].engine, "pause", Mock())
+            await pub.suspend(None)
+            assert len(hold_calls) == 1 and admission["closed_at"] is not None
+            past_deadline = True
+            with pytest.raises(RuntimeError, match="publication_timeout"):
+                await pub.apply(0, "plan", {"fence": pub.fence, "weight_version": 4, "plan": plan})
+            assert pub.phase == "failed" and len(fail_calls) == 1 and admission["failed"] is True
+
+    asyncio.run(run())
+
+
 @pytest.mark.L1
 def test_retract_settings_and_shared_admission() -> None:
     base = {
@@ -311,6 +425,8 @@ def test_retract_settings_and_shared_admission() -> None:
         ({"weight_update_mode": "drain"}, "weight_update_mode must be one of"),
         ({**retracting, "publication_timeout": 900.0}, "publication_timeout must be positive and below"),
         ({**retracting, "keepalive_interval": 180.0}, "keepalive_interval must be positive and below"),
+        ({"keepalive_interval": 0.0}, "keepalive_interval must be positive"),
+        ({"keepalive_interval": float("nan")}, "keepalive_interval must be positive"),
         ({"control_timeout": 0.0}, "control_timeout must be positive"),
     ):
         with pytest.raises(ValueError, match=message):
@@ -320,7 +436,52 @@ def test_retract_settings_and_shared_admission() -> None:
     # A retract trainer's publication calls fail one control timeout after the publication's deadline.
     retract = {"weight_update_mode": "retract", "publication_timeout": 100.0, "control_timeout": 20.0}
     assert ProxyWeightClient.request_timeouts(retract) == (120.0, 120.0)
+    assert ProxyWeightClient.negotiate_request_timeout(retract) == 920.0
+    assert ProxyWeightClient.routed_fanout_setup_timeout(retract) == 940.0
+    big_retract = {**retract, "update_timeout": 1200.0}
+    assert ProxyWeightClient.negotiate_request_timeout(big_retract) == 1220.0
+    assert ProxyWeightClient.routed_fanout_setup_timeout(big_retract) == 1240.0
     assert ProxyWeightClient.request_timeouts({}) == (2 * 900.0 + 4 * 120.0, 900.0 + 2 * 120.0)
+
+    # Initial v0 start/finish use negotiate_timeout; after v0 ready commits, steady-state v1+ uses publication_timeout + control_timeout.
+    seen_http_timeouts: list[tuple[str, float]] = []
+
+    class _FakeResp:
+        is_error = False
+        status_code = 200
+        text = "{}"
+
+        def json(self) -> dict[str, object]:
+            return {}
+
+    class _FakeHttp:
+        def post(self, path: str, *, json: dict[str, object], timeout: float) -> _FakeResp:
+            del json
+            seen_http_timeouts.append((path, timeout))
+            return _FakeResp()
+
+    pwc = object.__new__(ProxyWeightClient)
+    pwc.client = _FakeHttp()
+    pwc.replica = 0
+    pwc.timeout, pwc.drain_timeout = ProxyWeightClient.request_timeouts(big_retract)
+    pwc.negotiate_timeout = ProxyWeightClient.negotiate_request_timeout(big_retract)
+    pwc._initial_publication = True
+    pwc.fence = "f0"
+    pwc.plan = None
+    pwc.command("negotiate")
+    pwc.command("start")
+    pwc.command("finish")
+    pwc.command("ready", weight_version=0)
+    pwc.command("start")
+    pwc.command("finish")
+    assert seen_http_timeouts == [
+        ("replicas/0/negotiate", 1220.0),
+        ("replicas/0/start", 1220.0),
+        ("replicas/0/finish", 1220.0),
+        ("replicas/0/ready", 120.0),
+        ("replicas/0/start", 120.0),
+        ("replicas/0/finish", 120.0),
+    ]
     with tempfile.TemporaryFile() as shared:
         admission = SharedAdmission(shared.fileno())
         admission.write(False, 3, failed=True, closed_at=12.5)

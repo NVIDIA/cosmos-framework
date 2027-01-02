@@ -44,10 +44,16 @@ class ToyNet(torch.nn.Module):
             for parameter in self.parameters():
                 parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.5)
 
-    def forward(self, input_ids: torch.Tensor, logits_to_keep: torch.Tensor) -> torch.Tensor:  # [1,L], [K] -> [1,K,V]
+    def forward(
+        self, input_ids: torch.Tensor, logits_to_keep: torch.Tensor, sequence_lengths: list[int] | None = None
+    ) -> torch.Tensor:  # [1,L], [K] -> [1,K,V]
         hidden = self.embed(input_ids)  # [1,L,H]
-        steps = torch.arange(1, input_ids.shape[1] + 1, device=hidden.device, dtype=hidden.dtype)  # [L]
-        hidden = torch.tanh(self.block(hidden.cumsum(dim=1) / steps[None, :, None]))  # [1,L,H]
+        # The causal running mean resets at each document boundary of a physical row.
+        means = []
+        for segment in hidden.split(sequence_lengths or [input_ids.shape[1]], dim=1):
+            steps = torch.arange(1, segment.shape[1] + 1, device=hidden.device, dtype=hidden.dtype)  # [L_i]
+            means.append(segment.cumsum(dim=1) / steps[None, :, None])
+        hidden = torch.tanh(self.block(torch.cat(means, dim=1)))  # [1,L,H]
         return self.head(hidden[:, logits_to_keep])  # [1,K,V]
 
 
@@ -63,7 +69,11 @@ class ToyPolicy(torch.nn.Module):
 
     def forward_policy_batch(self, batch: dict) -> SimpleNamespace:
         device = next(self.net.parameters()).device
-        return SimpleNamespace(logits=self.net(batch["input_ids"].to(device), batch["logits_to_keep"].to(device)))
+        return SimpleNamespace(
+            logits=self.net(
+                batch["input_ids"].to(device), batch["logits_to_keep"].to(device), batch.get("sequence_lengths")
+            )
+        )
 
 
 def sign(rows: list[Trajectory], objective: str) -> None:

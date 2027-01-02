@@ -18,7 +18,8 @@ This module raises ``ValueError``; the proxy and the session turn it into ``Evid
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
@@ -130,10 +131,97 @@ def trainable_window_start(admitted: Any, mode: Any, weight_version: int, min_we
     return None
 
 
+@dataclass(frozen=True)
+class TokenVersionBounds:
+    """The oldest and newest weight versions that sampled a set of tokens, and how many tokens there are.
+
+    Used for the output of one request (``ActionSpan.sampled_versions``) and for the tokens one trajectory or group
+    trains on (``trained_versions``: its final loss mask). The trained bounds leave out tokens the loss never sees: a
+    shared prompt prefix, a subagent's generations, copied history, a masked truncated answer.
+    """
+
+    oldest_version: int
+    newest_version: int
+    tokens: int
+
+    def __post_init__(self) -> None:
+        if not (
+            type(self.oldest_version) is int
+            and type(self.newest_version) is int
+            and type(self.tokens) is int
+            and 0 <= self.oldest_version <= self.newest_version
+            and self.tokens > 0
+        ):
+            raise ValueError(f"invalid token version bounds {self!r}")
+
+    def to_json(self) -> dict[str, int]:
+        return {"oldest_version": self.oldest_version, "newest_version": self.newest_version, "tokens": self.tokens}
+
+    @classmethod
+    def from_json(cls, raw: Any) -> TokenVersionBounds | None:
+        """The bounds an event or checkpoint recorded, ``None`` for ``None``; refuses anything malformed."""
+        if raw is None:
+            return None
+        if not isinstance(raw, dict) or set(raw) != {"oldest_version", "newest_version", "tokens"}:
+            raise ValueError(f"invalid token version bounds {raw!r}")
+        return cls(raw["oldest_version"], raw["newest_version"], raw["tokens"])
+
+
+def span_version_bounds(spans: Sequence[Any], ranges: Iterable[tuple[int, int]]) -> TokenVersionBounds | None:
+    """The bounds of the tokens in the half-open ``ranges``, read from one record's ``weight_version_spans`` in the
+    same coordinates; ``None`` when the ranges hold no token.
+
+    Every token in ``ranges`` must fall inside a span that names an int version: a gap, a ``None`` version
+    (fixed-weight serving) or a range past the spans is refused rather than guessed."""
+    placed: list[tuple[int, int, Any]] = []
+    for span in spans:
+        if not isinstance(span, dict) or set(span) != _SPAN_KEYS:
+            raise ValueError(f"weight version span {span!r} is not {{start, end, weight_version}}")
+        placed.append((span["start"], span["end"], span["weight_version"]))
+    oldest: int | None = None
+    newest: int | None = None
+    count = 0
+    for start, stop in ranges:
+        if stop <= start:
+            continue
+        covered = 0
+        for low, high, version in placed:
+            lo, hi = max(start, low), min(stop, high)
+            if lo >= hi:
+                continue
+            if type(version) is not int:
+                raise ValueError(f"tokens [{lo}, {hi}) carry no committed weight version")
+            covered += hi - lo
+            oldest = version if oldest is None else min(oldest, version)
+            newest = version if newest is None else max(newest, version)
+        if covered != stop - start:
+            raise ValueError(f"weight version spans cover {covered} of tokens [{start}, {stop})")
+        count += covered
+    if count == 0:
+        return None
+    assert oldest is not None and newest is not None
+    return TokenVersionBounds(oldest, newest, count)
+
+
+def merge_version_bounds(parts: Iterable[TokenVersionBounds | None]) -> TokenVersionBounds | None:
+    """The bounds of the union of ``parts`` (rows, requests, answers); ``None`` when every part is ``None``."""
+    found = [part for part in parts if part is not None]
+    if not found:
+        return None
+    return TokenVersionBounds(
+        min(part.oldest_version for part in found),
+        max(part.newest_version for part in found),
+        sum(part.tokens for part in found),
+    )
+
+
 __all__ = [
+    "TokenVersionBounds",
     "check_single_weight_version",
     "check_weight_version_spans",
     "check_weight_version_window",
     "extend_weight_version_spans",
+    "merge_version_bounds",
     "trainable_window_start",
+    "span_version_bounds",
 ]

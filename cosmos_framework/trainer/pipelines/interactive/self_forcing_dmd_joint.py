@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Multiview RGB or RGB/LiDAR SF-DMD with detached causal history and per-chunk replay."""
+"""Multiview sensor SF-DMD with detached causal history and per-chunk replay."""
 
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd import Self
 from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_pipeline import (
     SelfForcingDMDPipeline,
 )
+from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_sensors import SensorReplay
 from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
 
 
@@ -598,11 +599,17 @@ class JointSelfForcingDMDExecutor(SelfForcingDMDExecutor):
         if sigma.shape != (1, 1):
             raise ValueError("Joint scoring requires one diffusion time shared by both sensors.")
         context_parallel_broadcast_tensor_list([timestep, sigma], self.pipeline.parallel_dims)
+        # Expand the same sample clock over the actual item groups, including all radar sensors.
+        clocks = {
+            m: sigma.expand(len(getattr(rollout.data, f"x0_tokens_{m}")), 1)
+            for m in self._joint_modalities(rollout.data)
+        }
         noised = self._add_noise_to_input(
             rollout.data,
             rollout.packed,
-            sigma.expand(2, 1),  # [2,1]
-            sigmas_lidar=sigma.expand(2, 1) if rollout.data.x0_tokens_lidar is not None else None,  # [2,1] or None
+            clocks["vision"],
+            sigmas_lidar=clocks.get("lidar"),
+            sigmas_radar=clocks.get("radar"),
         )
         return noised, timestep, sigma
 
@@ -641,7 +648,8 @@ class JointSelfForcingDMDExecutor(SelfForcingDMDExecutor):
 
     def _joint_sensor_weight(self, modality: str) -> float:
         rf = self.config.rectified_flow_training_config
-        return 1.0 if modality == "vision" or rf.lidar_loss_scale is None else rf.lidar_loss_scale / rf.loss_scale
+        scale = getattr(rf, f"{modality}_loss_scale", None) if modality != "vision" else None
+        return 1.0 if scale is None else scale / rf.loss_scale
 
     def _joint_critic(
         self, rollout: JointRollout, plans: list[SequencePlan], text: list[list[int]], resolutions: list[str]
@@ -750,6 +758,38 @@ class JointSelfForcingDMDExecutor(SelfForcingDMDExecutor):
             )  # []
         return metrics, total
 
+    def _sensor_rollout(
+        self,
+        data: GenerationDataClean,
+        plans: list[SequencePlan],
+        text: list[list[int]],
+        iteration: int,
+        student: bool,
+    ) -> SensorReplay:
+        """Keep V2 radar slots, physical camera visibility and per-item timing on the two-pass TF path."""
+        cfg = self.pipeline.config
+        views = data.num_views_per_vision_item
+        if data.batch_size != 1 or len(plans) != 1 or not views or not data.x0_tokens_vision:
+            raise ValueError("V2 SF-DMD requires one multiview sample per CP group")
+        if (
+            not self.pipeline._uses_multiview_replay_kv()
+            or not cfg.sf_replayed_training
+            or cfg.backward_grad_steps != 1
+        ):
+            raise ValueError("V2 SF-DMD requires multiview replay with last-step gradients")
+        if self.pipeline._get_teacher_forcing_replay_policy().control_visibility != "causal":
+            raise ValueError("V2 SF-DMD requires causal controls")
+        if cfg.sf_student_use_persistent_kv or cfg.sf_critic_use_persistent_kv:
+            raise ValueError("Timed radar and camera geometry require full two-pass TF replay")
+        if plans[0].has_action or plans[0].has_sound:
+            raise ValueError("V2 SF-DMD supports vision, LiDAR and radar")
+        packed = self.pipeline._pack_input_sequence(plans, text, data, torch.zeros((1, 1)))
+        self.pipeline._validate_teacher_forcing_pack(packed)
+        generated = replace(data, raw_state_vision=None, raw_state_lidar=None, raw_state_radar=None)
+        replay = SensorReplay(self, JointRollout(generated, packed, [], views[-1]), plans, text)
+        replay.generate(iteration, student)
+        return replay
+
     def training_step_closures(
         self, data_batch: dict[str, Any], iteration: int
     ) -> Iterator[tuple[str, Callable[[], tuple[dict[str, torch.Tensor], torch.Tensor]], bool]]:
@@ -761,6 +801,14 @@ class JointSelfForcingDMDExecutor(SelfForcingDMDExecutor):
             effective_iteration = (
                 self.get_student_iteration(iteration) if student_phase else self.get_fake_score_iteration(iteration)
             )
+            if "radar" in self.pipeline.config.joint_sensor_modalities:
+                replay = self._sensor_rollout(data, plans, text, effective_iteration, student_phase)
+            else:
+                replay = None
+        if replay is not None:
+            yield from replay.closures(student_phase, resolutions, negative)
+            return
+        with torch.no_grad():
             rollout = self._joint_rollout(
                 data,
                 plans,

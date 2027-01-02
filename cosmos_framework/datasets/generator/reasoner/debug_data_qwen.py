@@ -7,7 +7,6 @@ from transformers.models.auto.processing_auto import AutoProcessor
 
 from cosmos_framework.contracts.training import IGNORE_INDEX
 from cosmos_framework.data.reasoner.processors.constants import PROCESSOR_KEYS_TO_ADD
-from cosmos_framework.datasets.generator.reasoner.video_decoder_qwen import token_to_pixels
 from cosmos_framework.runtime.logging import log
 
 
@@ -18,6 +17,9 @@ def create_debug_input(tokenizer, seq_len, image_token_len, padding, num_images=
     }
 
     if image_token_len is not None:  # enforce a token length for debugging
+        # Registering debug datasets must not initialize the video codec.
+        from cosmos_framework.datasets.generator.reasoner.video_decoder_qwen import token_to_pixels
+
         max_total_pixels = token_to_pixels(
             image_token_len,
             patch_size=tokenizer.patch_size,

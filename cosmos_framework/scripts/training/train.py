@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import traceback
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from loguru import logger as logging
@@ -121,9 +122,10 @@ def launch(config: Config, args: argparse.Namespace) -> None:
         raise ValueError("ClusterPulse cannot be combined with nsys/PyTorch profiling in the resolved experiment")
 
     from cosmos_framework.configs.core import instantiate
+    from cosmos_framework.configs.core.registry import locate
     from cosmos_framework.datasets.generator.processor_cache import share_dataloader_tokenizer_configs
     from cosmos_framework.parallelism import context as distributed
-    from cosmos_framework.runtime.launch import init_runtime
+    from cosmos_framework.runtime import launch as runtime_launch
     from cosmos_framework.runtime.launch.context_managers import (
         data_loader_init,
         distributed_init,
@@ -155,7 +157,7 @@ def launch(config: Config, args: argparse.Namespace) -> None:
     config.validate()
     # Freeze the config so developers don't change it during training.
     config.freeze()  # type: ignore
-    init_runtime(config)
+    runtime_launch.init_runtime(config)
     trainer = config.trainer.type(config)
     # Setup the miscellaneous stuff for reproducibility.
     log_reproducible_setup(config, args)
@@ -170,7 +172,11 @@ def launch(config: Config, args: argparse.Namespace) -> None:
             debugpy.wait_for_client()  # noqa: T100
 
     with model_init():
-        model = instantiate(config.model)
+        target = config.model.get("_target_") if isinstance(config.model, Mapping) else None
+        if isinstance(target, str):
+            target = locate(target)
+        init_kwargs = getattr(target, "training_init_kwargs", None)
+        model = instantiate(config.model, **(init_kwargs(config, trainer) if init_kwargs else {}))
 
     # Create the dataloaders.
     with data_loader_init():

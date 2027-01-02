@@ -58,6 +58,7 @@ def _encode_with_host_lengths(
     input_features: torch.Tensor,  # [B,T,M]
     lengths: list[int],
     *,
+    full_audio_max_length: int | None = None,
     pre_projection: bool,
 ) -> tuple[torch.Tensor, list[int]]:  # [N,D] encoded frames of all clips in order, and each clip's share of N
     """Run the native audio tower on padded log-mels; ``D`` is ``d_model`` before the projection, else ``output_dim``."""
@@ -66,7 +67,9 @@ def _encode_with_host_lengths(
     # The convolutions see each clip cut into chunk_size-frame chunks plus a shorter tail, one chunk per row of
     # chunk_frames frames, which they encode into token_width frames. Only a clip's last chunk is short, so the clip's
     # frames fill its rows from the first, and its clip_tokens encoded frames fill their encodings from the first.
-    chunk_frames = min(chunk_size, max(lengths))
+    # Shortening the padded rows after CP selection changes the last valid token's convolution
+    # receptive field. Use the same width as the complete pack, including when all clips are short.
+    chunk_frames = min(chunk_size, max(lengths) if full_audio_max_length is None else full_audio_max_length)
     token_width, *clip_tokens = get_qwen3_omni_audio_output_lengths(torch.tensor([chunk_frames, *lengths])).tolist()
     first_rows = list(accumulate((-(-length // chunk_size) for length in lengths), initial=0))  # [B+1]
     num_chunks = first_rows[-1]
@@ -158,12 +161,15 @@ class Qwen3OmniThinkingAudioEncoder(nn.Module):
         input_features: torch.Tensor,
         input_lengths: torch.Tensor,
         host_input_lengths: list[int] | None = None,
+        *,
+        full_audio_max_length: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:  # input_features: [B,T,128], input_lengths: [B], returns [B,T',D], [B]
         """Encode padded log-mels and return padded native audio features.
 
         ``host_input_lengths`` repeats ``input_lengths`` as Python integers when the caller already holds them;
         otherwise they are read back here, the encoder's only host synchronization. The native projection is
         skipped in ``pre_projection`` mode, whose output is that projection's input.
+        ``full_audio_max_length`` is the longest valid feature length before CP clip selection.
         """
         lengths = input_lengths.tolist() if host_input_lengths is None else list(host_input_lengths)
         batch, frames = input_features.shape[:2]
@@ -178,6 +184,7 @@ class Qwen3OmniThinkingAudioEncoder(nn.Module):
                 self.encoder,
                 input_features,
                 lengths,
+                full_audio_max_length=full_audio_max_length,
                 pre_projection=self.output_mode == "pre_projection",
             )  # [N,D] with D=d_model in pre_projection mode, otherwise output_dim
         padded_features = nn.utils.rnn.pad_sequence(
@@ -200,6 +207,14 @@ class Qwen3OmniAudioProjector(AudioProjector):
 
 class Qwen3OmniAudioModel(nn.Module):
     """Composable Qwen3-Omni Thinking encoder and Cosmos projector."""
+
+    requires_full_audio_max_length: bool = True
+
+    @property
+    def supports_span_local_audio(self) -> bool:
+        # Convolution chunks stay within clips. Only FA2 honors the packed attention
+        # windows here. Eager attention can mix clips even with cu_seqlens supplied.
+        return self.encoder.encoder.config._attn_implementation == "flash_attention_2"
 
     def __init__(
         self,
@@ -236,16 +251,17 @@ class Qwen3OmniAudioModel(nn.Module):
         audio_features: torch.Tensor,
         audio_feature_lengths: torch.Tensor,
         audio_token_lengths: torch.Tensor,
+        *,
+        full_audio_max_length: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Consume the common audio processor ABI and return projected features."""
-        # Read both length vectors back in one transfer, the audio tower's only host synchronization, and check
-        # them before any encoder work is queued.
-        all_lengths: list[int] = torch.cat(
-            (
-                audio_feature_lengths,
-                audio_token_lengths.to(device=audio_feature_lengths.device, dtype=audio_feature_lengths.dtype),
-            )
-        ).tolist()  # [B+B']
+        # Read both length vectors and the optional pre-selection maximum in one transfer, the
+        # audio tower's only host synchronization, and check them before any encoder work is queued.
+        lengths = [audio_feature_lengths, audio_token_lengths.to(audio_feature_lengths)]
+        if full_audio_max_length is not None:
+            lengths.append(full_audio_max_length.reshape(1))
+        all_lengths: list[int] = torch.cat(lengths).tolist()
+        full_max = all_lengths.pop() if full_audio_max_length is not None else None
         feature_lengths = all_lengths[: audio_feature_lengths.numel()]  # [B]
         processor_lengths = all_lengths[audio_feature_lengths.numel() :]  # [B']
         encoder_lengths = get_qwen3_omni_audio_output_lengths(torch.tensor(feature_lengths)).tolist()  # [B]
@@ -255,7 +271,10 @@ class Qwen3OmniAudioModel(nn.Module):
                 f"processor={processor_lengths}, encoder={encoder_lengths}"
             )
         encoded_features, output_lengths = self.encoder(
-            audio_features, audio_feature_lengths, host_input_lengths=feature_lengths
+            audio_features,
+            audio_feature_lengths,
+            host_input_lengths=feature_lengths,
+            full_audio_max_length=full_max,
         )  # [B,T',D], [B]
         encoded_features = encoded_features.to(dtype=self.projector.linear_fc1.weight.dtype)
         return self.projector(encoded_features), output_lengths

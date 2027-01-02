@@ -37,9 +37,10 @@ from cosmos_framework.posttrain.algorithm.opd import (
     _scored_metrics,
     _scored_signal,
 )
-from cosmos_framework.posttrain.algorithm.ppo.row_objective import row_logits
+from cosmos_framework.posttrain.algorithm.ppo.row_objective import logits_from_row_batch, row_logits
 from cosmos_framework.posttrain.algorithm.primitives.objective import Objective, Reduction
 from cosmos_framework.posttrain.config.mopd import ResolvedObjective
+from cosmos_framework.posttrain.data.packer.recorded import pack_recorded_batch
 from cosmos_framework.posttrain.schema.trajectory import ObsBundle, RecordedSegment, Status, Trajectory, Transition
 from cosmos_framework.posttrain.utils.dist import run_rank_converged
 
@@ -102,7 +103,16 @@ def mopd_row(trajectory: Trajectory) -> MOPDRow:
         trajectory.transitions[0].algo_extra.get(MOPD_ROW_KEY), MOPDRow
     ):
         raise ValueError(f"trajectory {trajectory.id!r} is not a recorded MOPD row")
-    return trajectory.transitions[0].algo_extra[MOPD_ROW_KEY]
+    transition = trajectory.transitions[0]
+    row: MOPDRow = transition.algo_extra[MOPD_ROW_KEY]
+    if (row.row_id, row.episode_id, row.group_id, row.recording) != (
+        trajectory.id,
+        trajectory.session,
+        trajectory.group_id,
+        transition.recorded,
+    ):
+        raise ValueError(f"recorded MOPD row identity mismatch for {trajectory.id!r}")
+    return row
 
 
 @dataclass(frozen=True)
@@ -159,39 +169,57 @@ def converged_forward(
     return run_rank_converged(local, context)
 
 
-def make_recorded_mopd_objective(objective: ResolvedObjective, *, identity: dict[str, Any] | None = None) -> Objective:
-    """The MOPD objective over recorded rows, one row (or a probe) per call, reduced per episode."""
+def make_recorded_mopd_objective(
+    objective: ResolvedObjective, *, identity: dict[str, Any] | None = None, token_budget: int | None = None
+) -> Objective:
+    """Score an ordered set of teacher-signed rows in one student forward, reduced per episode."""
     rule = objective_rule(objective)
 
     def fn(model: Any, trajectories: list[Trajectory]) -> tuple[torch.Tensor, dict[str, Any]]:
-        def prepare_row() -> RecordedForward | None:
+        def prepare_rows() -> tuple[list[RecordedForward], dict[str, Any] | None]:
             _require_full_logits(model, "MOPD recorded objective")
-            if len(trajectories) > 1:
+            if token_budget is None and len(trajectories) > 1:
                 raise ValueError(f"recorded MOPD rows run one per forward, got {len(trajectories)}")
-            return materialize(trajectories[0]) if trajectories else None
+            rows = [materialize(trajectory) for trajectory in trajectories]
+            if token_budget is None or not rows:
+                return rows, None
+            if any(row.media for row in rows):
+                raise ValueError("MOPD sequence packing requires text-only recorded rows")
+            if len(rows) > 1 and sum(row.input_ids.shape[1] for row in rows) > token_budget:
+                raise ValueError("MOPD pack exceeds train_token_budget")
+            batch = pack_recorded_batch([row.input_ids for row in rows], [row.predict for row in rows])
+            return rows, batch
 
         net = getattr(model, "net", model)
         device = next(net.parameters()).device
-        forward = run_rank_converged(prepare_row, "MOPD recorded row materialization")
-        logits = row_logits(model, forward)  # [1,N,V], or the probe's [1,1,V]
-        widths = [] if forward is None else [int(forward.predict.numel())]
+        rows, batch = run_rank_converged(prepare_rows, "MOPD recorded row materialization")
+        if batch is None:
+            logits = row_logits(model, rows[0] if rows else None)  # [1,N,V], or the probe's [1,1,V]
+        else:
+            logits = logits_from_row_batch(model, batch)  # [1,sum(N_i),V]
+        widths = [int(row.predict.numel()) for row in rows]
 
         def finalize_local() -> tuple[torch.Tensor, float, dict[str, float]]:
-            if forward is None:
+            if not rows:
                 return logits.sum() * 0.0, 0.0, rule.empty_diagnostics
-            count = widths[0]
-            signal = _scored_signal(trajectories[0].transitions[0], count, signal_kind=rule.signal_kind)
+            signals = [
+                _scored_signal(trajectory.transitions[0], count, signal_kind=rule.signal_kind)
+                for trajectory, count in zip(trajectories, widths, strict=True)
+            ]
             scored = ScoredBatch(
                 logits[0],
-                forward.actions.to(device),
-                [signal],
+                torch.cat([row.actions for row in rows]).to(device),
+                signals,
                 widths,
-                forward.behavior.to(device) if rule.rollout_scores else None,
+                torch.cat([row.behavior for row in rows]).to(device) if rule.rollout_scores else None,
                 device,
             )
             values, diagnostics = rule.per_token(scored)  # [N]
-            episode_tokens = forward.row.episode_tokens
-            return values.sum() / episode_tokens, count / episode_tokens, diagnostics
+            # One episode can straddle several packs. Every segment keeps its whole episode's divisor.
+            parts = values.split(widths)
+            terms = [part.sum() / row.row.episode_tokens for part, row in zip(parts, rows, strict=True)]
+            mass = sum(n / row.row.episode_tokens for n, row in zip(widths, rows, strict=True))
+            return torch.stack(terms).sum(), mass, diagnostics
 
         loss, denominator, diagnostics = _converged_finalize(
             finalize_local, device, context="MOPD recorded row finalization"

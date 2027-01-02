@@ -31,6 +31,7 @@ from cosmos_framework.model.mot.causal.flex_attention import (
     build_multiview_transfer_ar_flex_metadata,
     build_teacher_forcing_multiview_flex_metadata,
 )
+from cosmos_framework.model.mot.causal.multiview_ar import JointARCache
 from cosmos_framework.model.mot.causal.rolling_kv.rolling_replay import (
     RollingReplayRequest,
     build_rolling_replay_metadata,
@@ -189,8 +190,23 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
         attention_meta = kwargs.get("attention_mask")
         if not isinstance(attention_meta, SplitInfo) or attention_meta.is_three_way:
             raise ValueError("Interactive multiview teacher forcing requires two-way SplitInfo metadata.")
-        if attention_meta.rotary_cape_payload is not None and not full_tf:
-            raise ValueError("Causal rotary CaPE requires full teacher forcing without a rolling or AR cache.")
+        # Joint replay restores absolute positions and retains all earlier chunks.
+        # Its control-to-history edges must match full TF even without a CaPE transform.
+        joint_full_history = (
+            isinstance(joint_cache, JointARCache)
+            and teacher_forcing_pass in ("clean", "noisy")
+            and rolling_request is None
+            and ar_metadata is None
+            and packed_seq.lidar is not None
+        )
+        joint_cape = (
+            joint_full_history
+            and attention_meta.rotary_cape_payload is not None
+            and packed_seq.rotary_cape_poses_per_sample is not None
+            and teacher_forcing_replay_policy.control_visibility == "causal"
+        )
+        if attention_meta.rotary_cape_payload is not None and not (full_tf or joint_cape):
+            raise ValueError("Causal rotary CaPE requires full teacher forcing or persistent joint RGB/LiDAR replay.")
         if not args or not isinstance(args[0], dict):
             raise TypeError("The interactive network expected a SequencePack as the language-model input.")
         input_pack: SequencePack = args[0]
@@ -329,6 +345,11 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
             padding = flex_metadata.seq_len - global_und_seq_len - global_gen_seq_len - indexes.numel()
             attention_meta.clean_key_cape_payload = torch.nn.functional.pad(history, (0, 0, 0, padding))
         if joint_cache is not None:
+            if joint_cape:
+                assert attention_meta.rotary_cape_payload is not None
+                joint_cache.memory.cape_payload = attention_meta.rotary_cape_payload[1]  # [Q_padded,57]
+            elif joint_cache.memory.cape_payload is not None:
+                raise ValueError("Cannot drop CaPE within a persistent joint rollout.")
             flex_metadata = joint_cache.augment_metadata(
                 flex_metadata,
                 sensor_items,
@@ -338,7 +359,7 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
         flex_metadata = replace(
             flex_metadata,
             teacher_forcing_replay_policy=teacher_forcing_replay_policy,
-            full_teacher_forcing=full_tf,
+            full_teacher_forcing=full_tf or joint_full_history,
         )
         if multiview_backend == "flex_cudnn":
             # Ulysses restores the global sequence and shards heads, repeating KV heads first

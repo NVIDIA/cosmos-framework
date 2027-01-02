@@ -21,8 +21,8 @@ With p the student's CURRENT full-vocabulary distribution (gradient kept) and q 
 
 Both reduce ``seq-mean-token-mean``: each episode (one row on the single-turn path) weighs the same
 however many tokens it has, and the skeleton divides by the DP-mean episode count once
-(``OBJECTIVE_WEIGHT_SUM``). The fp32 cast, the full-vocabulary logsumexp and the gather run inside
-one activation-checkpointed chunk of positions, so neither direction holds an fp32 ``[N, V]``.
+(``OBJECTIVE_WEIGHT_SUM``). Low-precision logits are upcast one chunk at a time. For
+native FP32 logits, backward fills one dense derivative directly, without per-chunk slice gradients.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 import torch
+from torch.autograd.function import once_differentiable
 from torch.utils.checkpoint import checkpoint
 
 from cosmos_framework.posttrain.algorithm.opd import (
@@ -91,10 +92,40 @@ METRIC_ADAPTER = MetricAdapter(
 )
 
 
+class _FP32SupportLogprobs(torch.autograd.Function):
+    """Avoid a full [N,V] slice backward for every 512 scored positions of a dense FP32 head."""
+
+    @staticmethod
+    def forward(ctx: Any, logits: torch.Tensor, ids: torch.Tensor, chunk_rows: int) -> torch.Tensor:
+        norm = logits.new_empty((len(logits), 1))  # [N,1]
+        for start in range(0, len(logits), chunk_rows):
+            rows = slice(start, start + chunk_rows)
+            torch.logsumexp(logits[rows], dim=-1, keepdim=True, out=norm[rows])
+        ctx.save_for_backward(logits, ids, norm)
+        ctx.chunk_rows = chunk_rows
+        return logits.gather(1, ids) - norm  # [N,K]
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        logits, ids, norm = ctx.saved_tensors
+        # dZ = scatter_add(dY) - softmax(Z) * sum(dY). Reuse the result as the probability workspace.
+        dz = torch.empty_like(logits)  # [N,V]
+        for start in range(0, len(logits), ctx.chunk_rows):
+            rows = slice(start, start + ctx.chunk_rows)
+            block = dz[rows]
+            torch.sub(logits[rows], norm[rows], out=block)
+            block.exp_().mul_(-grad[rows].sum(dim=-1, keepdim=True))
+            block.scatter_add_(1, ids[rows], grad[rows])
+        return dz, None, None
+
+
 def chunked_support_logprobs(
     student_logits: torch.Tensor, support_ids: torch.Tensor, chunk_rows: int = CHUNK_ROWS
 ) -> torch.Tensor:  # student_logits: [N,V], support_ids: [N,K], returns [N,K] fp32
     """Full-vocabulary student logprobs at ``support_ids``, recomputed chunk by chunk in backward."""
+    if student_logits.dtype == torch.float32 and student_logits.shape[0] > chunk_rows:
+        return cast(torch.Tensor, _FP32SupportLogprobs.apply(student_logits, support_ids, chunk_rows))
     pieces = [
         checkpoint(
             _support_logprobs,

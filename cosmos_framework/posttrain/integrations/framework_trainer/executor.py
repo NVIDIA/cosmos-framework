@@ -28,13 +28,16 @@ class ObjectiveExecutor(Executor):
     """The objective chooses normalization and admission; Trainer owns every backward and step."""
 
     trainer: CausalPolicyTrainer
+    _fsdp_local_foreach_clip: bool
     rejection: Literal["nonfinite_loss", "nonfinite_gradient", "zero_gradient"] | None
     learning_rate: float
     metrics: dict[str, Any]
 
-    def __init__(self, trainer: CausalPolicyTrainer) -> None:
+    def __init__(self, trainer: CausalPolicyTrainer, *, fsdp_local_foreach_clip: bool = False) -> None:
         super().__init__(trainer._net(), {})
         self.trainer = trainer
+        self._fsdp_local_foreach_clip = fsdp_local_foreach_clip
+        self._layout_reported = False
         self.rejection = None
         self.learning_rate = 0.0
         self.metrics = {}
@@ -46,7 +49,17 @@ class ObjectiveExecutor(Executor):
         validator = getattr(trainer.objective, "validate_training_batch", None)
         if validator is not None:
             run_rank_converged(lambda: validator(data_batch, iteration), "objective training-batch contract")
-        loss, metrics = trainer.objective(trainer.model, data_batch)  # [], metrics
+        schedule = getattr(trainer._net(), "_flex_backward_schedule", None)
+        if schedule is not None and schedule._first:
+            run_rank_converged(lambda: schedule.require_reference(trainer), "Check first policy Flex prerequisites")
+
+            def forward_and_join() -> tuple[torch.Tensor, dict[str, Any]]:
+                with schedule.first_forward():
+                    return trainer.objective(trainer.model, data_batch)
+
+            loss, metrics = run_rank_converged(forward_and_join, "First Policy forward and native Flex preparation")
+        else:
+            loss, metrics = trainer.objective(trainer.model, data_batch)  # [], metrics
         trainer._replay_pinned(active=bool(data_batch))
         metrics.update(trainer._replay_metrics())
         self.metrics = metrics
@@ -94,7 +107,12 @@ class ObjectiveExecutor(Executor):
             return
         if trainer.max_grad_norm > 0 or trainer.skip_zero_grad:
             limit = trainer.max_grad_norm if trainer.max_grad_norm > 0 else float("inf")
-            norm = torch.nn.utils.clip_grad_norm_(parameters, limit)  # []
+            if self._fsdp_local_foreach_clip:
+                from cosmos_framework.posttrain.integrations.framework_trainer.fsdp_clip import clip_grad_norm_
+
+                norm, _ = clip_grad_norm_(parameters, limit)  # []
+            else:
+                norm = torch.nn.utils.clip_grad_norm_(parameters, limit)  # []
             if not all_ranks_tensor_finite(norm):
                 self.rejection = "nonfinite_gradient"
                 return
@@ -119,6 +137,41 @@ class ObjectiveExecutor(Executor):
 
     def on_after_optimizer_step(self, optimizer: Any, scheduler: Any, iteration: int) -> None:
         self.trainer._validate_post_optimizer_step()
+        if not self._layout_reported:
+            net = self.trainer._net()
+            settings = getattr(net, "_trainer_layout_report", None)
+            if settings is not None:
+                from cosmos_framework.posttrain.utils.log import info0
+
+                counts = dict(getattr(net, "_rs_pack_stats", {}))
+                schedule = getattr(net, "_flex_backward_schedule", None)
+                sac = getattr(net, "_sac_stats", {})
+                routes = getattr(getattr(self.trainer, "_reference_window", None), "route_counts", {})
+                info0(
+                    f"Trainer first update RS={counts} async_flex_started={bool(getattr(schedule, '_started', False))} "
+                    f"SAC={sac.get('hits', 0)}/{sac.get('saves', 0)} first_routes={routes}"
+                )
+            self._layout_reported = True
 
     def run_update_stage(self, action: Callable[[], None], *, stage: str) -> None:
+        if stage == "optimizer_step" and getattr(self.trainer, "policy_rpc_gc", False):
+            from cosmos_framework.posttrain.integrations.framework_trainer.policy_gc import original_optimizer_gc
+
+            with original_optimizer_gc():
+                return self._run_stage(action, stage=stage)
+        return self._run_stage(action, stage=stage)
+
+    def _run_stage(self, action: Callable[[], None], *, stage: str) -> None:
+        if stage == "optimizer_step":
+            from cosmos_framework.posttrain.integrations.framework_trainer.performance import active, phase
+
+            if (update := active()) is not None:
+
+                def measured_action() -> None:
+                    with phase("optimizer_action"):
+                        action()
+
+                with update.optimizer():
+                    run_rank_converged(measured_action, f"framework trainer {stage}")
+                return
         run_rank_converged(action, f"framework trainer {stage}")

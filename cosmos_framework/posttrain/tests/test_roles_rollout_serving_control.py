@@ -45,6 +45,7 @@ def _engine(
     fails: bool = False,
     draft_tensors: tuple[int, int] = (0, 0),
     reloads_draft: bool = False,
+    draft_unloaded: bool = False,
     update_timeout: float = 900.0,
 ) -> Iterator[tuple[EngineControl, list[_Worker]]]:
     native = [_Worker(fails=fails and rank == 1, draft_tensors=draft_tensors[rank]) for rank in range(2)]
@@ -86,6 +87,7 @@ def _engine(
         tensor_parallel_size=len(native),
         update_timeout=update_timeout,
         reloads_draft=reloads_draft,
+        draft_unloaded=draft_unloaded,
     )
     try:
         yield control, native
@@ -121,6 +123,46 @@ def test_level2_weights_wake_reloads_the_draft_on_every_worker_before_a_weight_s
         assert [worker.reloads for worker in workers] == [1, 1]
         control.wake_up(None)  # already restored: no second reload
         assert [worker.reloads for worker in workers] == [1, 1]
+
+
+def test_a_dummy_built_engine_reads_its_draft_before_its_first_weight_stream() -> None:
+    """``load_format=dummy`` builds the draft without its checkpoint; nothing but this read ever loads it."""
+
+    class Reached(Exception):
+        pass
+
+    def stream(control: EngineControl) -> list[str]:
+        """Start a weight stream up to its first call after any draft read; the methods called on the workers."""
+        methods: list[str] = []
+        native_rpc = control.rpc
+
+        def rpc(method: str, timeout: float | None = None, *, args: tuple = ()) -> list[Any]:
+            methods.append(method)
+            if method != "posttrain_reload_draft":
+                raise Reached
+            return native_rpc(method, timeout, args=args)
+
+        control.rpc = rpc  # type: ignore[method-assign]
+        with pytest.raises(Reached):
+            control.start(False, "fence", None)
+        control.rpc = native_rpc  # type: ignore[method-assign]
+        return methods
+
+    # An engine that never slept: the first stream reads the draft, a later one does not.
+    with _engine(draft_tensors=(12, 12), reloads_draft=True, draft_unloaded=True) as (control, workers):
+        assert stream(control) == ["posttrain_reload_draft", "posttrain_capture_loads"]
+        assert stream(control) == ["posttrain_capture_loads"]
+        assert [worker.reloads for worker in workers] == [1, 1]
+    # An engine that slept first: the weights wake reads it, once.
+    with _engine(draft_tensors=(12, 12), reloads_draft=True, draft_unloaded=True) as (control, workers):
+        control.sleep(2)
+        control.wake_up(("weights",))
+        assert stream(control) == ["posttrain_capture_loads"]
+        assert [worker.reloads for worker in workers] == [1, 1]
+    # An engine built from its checkpoints reads nothing.
+    with _engine(draft_tensors=(12, 12), reloads_draft=True) as (control, workers):
+        assert stream(control) == ["posttrain_capture_loads"]
+        assert [worker.reloads for worker in workers] == [0, 0]
 
 
 def test_level1_wake_keeps_the_host_copy_of_the_draft() -> None:

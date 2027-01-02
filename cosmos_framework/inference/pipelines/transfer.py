@@ -240,6 +240,13 @@ def build_control_cfg_postprocess(
             # resets all diffusion-cache histories at the interval boundary.
             return ("cond_no_control",) if control_active(timestep) else ()
 
+        def check(timestep: torch.Tensor, text_guidance_scale: float) -> None:  # timestep: [B,1]
+            if control_active(timestep) and text_guidance_scale == 0.0:
+                raise ValueError(
+                    "control_guidance != 1.0 cannot be composed with text guidance scale 0.0 because "
+                    "the text-CFG blend would discard every conditional control increment."
+                )
+
         def postprocess(
             cond_v_full: list[torch.Tensor],
             noise_x: list[torch.Tensor],
@@ -249,11 +256,7 @@ def build_control_cfg_postprocess(
             if not control_active(timestep):
                 return cond_v_full
 
-            if text_guidance_scale == 0.0:
-                raise ValueError(
-                    "control_guidance != 1.0 cannot be composed with text guidance scale 0.0 because "
-                    "the text-CFG blend would discard every conditional control increment."
-                )
+            check(timestep, text_guidance_scale)
 
             # Text CFG subsequently multiplies every change to the conditional
             # branch by its guidance scale. Compensate here so the final control
@@ -283,6 +286,6 @@ def build_control_cfg_postprocess(
                 for v_full_i, v_nc_i, ranges in zip(cond_v_full, cond_v_nc, target_ranges, strict=True)
             ]  # list of [N_i]
 
-        return VelocityPostprocess(apply=postprocess, cfg_branches=cfg_branches)
+        return VelocityPostprocess(apply=postprocess, cfg_branches=cfg_branches, check=check)
 
     return builder

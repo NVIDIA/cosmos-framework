@@ -37,6 +37,7 @@ from cosmos_framework.trainer.pipelines.interactive.multiview_ar import (
 )
 
 
+@torch.no_grad()
 def sample_nonrolling_joint_ar(
     host: Any,
     inputs: ARGenerationInputs,

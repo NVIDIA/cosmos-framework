@@ -9,24 +9,8 @@ from typing import Any
 
 import torch
 
-
-def _validate_audio_merge_inputs(
-    input_ids: torch.Tensor,
-    inputs_embeds: torch.Tensor,
-    audio_embeddings: torch.Tensor,
-    audio_token_id: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    token_mask = input_ids == int(audio_token_id)
-    flattened_audio_embeddings = audio_embeddings.flatten(0, -2)
-    num_placeholders = int(token_mask.sum().item())
-    if num_placeholders != flattened_audio_embeddings.shape[0]:
-        raise ValueError(
-            "audio features and audio placeholder tokens do not match: "
-            f"tokens={num_placeholders}, features={flattened_audio_embeddings.shape[0]}"
-        )
-
-    expanded_mask = token_mask.unsqueeze(-1).expand_as(inputs_embeds)
-    return expanded_mask, flattened_audio_embeddings
+from cosmos_framework.model.reasoner.qwen3_vl.utils import insert_placeholder_rows
+from cosmos_framework.parallelism.vlm_context_parallel import local_token_span
 
 
 def merge_audio_embeddings(
@@ -35,14 +19,12 @@ def merge_audio_embeddings(
     audio_embeddings: torch.Tensor,
     audio_token_id: int,
 ) -> torch.Tensor:
-    """Return token embeddings with audio placeholders replaced in row-major order."""
-    expanded_mask, flattened_audio_embeddings = _validate_audio_merge_inputs(
-        input_ids,
-        inputs_embeds,
-        audio_embeddings,
-        audio_token_id,
-    )
-    return inputs_embeds.masked_scatter(expanded_mask, flattened_audio_embeddings)
+    """Return token embeddings with audio placeholders replaced in row-major order.
+
+    The placeholder count is checked against the feature rows on the device (``insert_placeholder_rows``), so the
+    merge, forward and backward, never waits for the GPU.
+    """
+    return insert_placeholder_rows(inputs_embeds, input_ids == int(audio_token_id), audio_embeddings.flatten(0, -2))
 
 
 def _restrict_token_embedding_gradients(
@@ -125,6 +107,90 @@ def merge_projected_audio_embeddings(
         flattened_audio_embeddings,
         int(audio_token_id),
     )
+
+
+def select_clips(
+    audio_token_lengths: torch.Tensor,  # [N_clip]
+    token_needed: torch.Tensor,  # [N_audio] bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pick the clips that hold at least one needed audio token.
+
+    A clip is one row of the audio batch; the audio tower encodes rows independently, so encoding a
+    subset reproduces their features when the tower retains the full batch's padding geometry.
+
+    Args:
+        audio_token_lengths: Audio tokens per clip, in the order of the audio placeholders.
+        token_needed: Which audio tokens are needed, in placeholder order.
+
+    Returns:
+        ``(clip_selected, token_selected)``: boolean masks over the clips ``[N_clip]`` and over the audio
+        tokens ``[N_audio]`` of the selected clips.
+    """
+    num_clips = audio_token_lengths.shape[0]
+    clip_of_token = torch.repeat_interleave(
+        torch.arange(num_clips, device=audio_token_lengths.device), audio_token_lengths
+    )  # [N_audio]
+    if clip_of_token.shape[0] != token_needed.shape[0]:
+        raise ValueError(
+            f"audio_token_lengths describe {clip_of_token.shape[0]} audio tokens, token_needed has "
+            f"{token_needed.shape[0]}"
+        )
+    clip_selected = torch.zeros(num_clips, dtype=torch.bool, device=audio_token_lengths.device)  # [N_clip]
+    clip_selected[clip_of_token[token_needed]] = True
+    return clip_selected, clip_selected[clip_of_token]
+
+
+def _span_local_audio_embeddings(
+    model: Any,
+    input_ids: torch.Tensor,  # [1,N]
+    audio_features: torch.Tensor,  # [N_clip,T,M]
+    audio_feature_lengths: torch.Tensor,  # [N_clip]
+    audio_token_lengths: torch.Tensor,  # [N_clip]
+    audio_token_id: int,
+    group: Any,
+    embedding_dtype: torch.dtype,
+) -> torch.Tensor:  # returns [N_audio,D]
+    """Encode only the clips with an audio token in this context-parallel rank's token span.
+
+    Context parallelism keeps this rank's contiguous token span of the row. Rows of the other clips stay
+    zero: the context-parallel slice drops them before the decoder.
+    """
+    if input_ids.shape[0] != 1:
+        raise ValueError("Span-local audio encoding requires one complete row shaped [1,N]")
+    span_start, span_length = local_token_span(input_ids.shape[1], group)
+    positions = (input_ids[0] == int(audio_token_id)).nonzero(as_tuple=True)[0]  # [N_audio]
+    token_needed = (positions >= span_start) & (positions < span_start + span_length)  # [N_audio]
+    clip_selected, token_selected = select_clips(audio_token_lengths, token_needed)
+    if bool(clip_selected.any()):
+        # Some convolutional towers derive their padding from the longest valid clip in the pack.
+        # Keep that boundary even when this rank only encodes shorter clips.
+        padding: dict[str, torch.Tensor] = {}
+        if getattr(model.sound_und_model, "requires_full_audio_max_length", False):
+            padding["full_audio_max_length"] = audio_feature_lengths.max()
+        projected, embedding_lengths = model.sound_und_model(
+            audio_features=audio_features[clip_selected],
+            audio_feature_lengths=audio_feature_lengths[clip_selected],
+            audio_token_lengths=audio_token_lengths[clip_selected],
+            **padding,
+        )  # [N_selected_clip,T_out,D], [N_selected_clip]
+        # Checked on the device: comparing on the host would wait for the GPU once per micro-step.
+        torch._assert_async(
+            (embedding_lengths.to(audio_token_lengths) == audio_token_lengths[clip_selected]).all(),
+            "audio embedding lengths must match audio_token_lengths for every clip",
+        )
+        valid = torch.arange(projected.shape[1], device=projected.device).unsqueeze(0) < embedding_lengths.to(
+            projected.device
+        ).unsqueeze(1)  # [N_selected_clip,T_out]
+        selected = projected[valid].to(dtype=embedding_dtype)  # [N_selected_audio,D]
+        rows = token_selected.nonzero(as_tuple=True)[0]  # [N_selected_audio]
+        return selected.new_zeros(token_selected.shape[0], selected.shape[-1]).index_copy(0, rows, selected)
+    # No audio token in this span. Every rank must still call the audio tower once per step (FSDP
+    # all-gathers stay in sync) and keep its parameters in the graph, as non-audio batches do.
+    encoder_zero = _encoder_dummy_zero(model)  # scalar
+    width = model.get_input_embeddings().weight.shape[-1]
+    return torch.zeros(
+        token_selected.shape[0], width, device=input_ids.device, dtype=embedding_dtype
+    ) + encoder_zero.to(dtype=embedding_dtype)
 
 
 _AUDIO_FORWARD_ARGUMENTS = (
@@ -277,23 +343,52 @@ def _make_reasoner_audio_forward(
             )
         encoder_parameter = next(self.sound_und_model.encoder.parameters(), None)
         encoder_dtype = encoder_parameter.dtype if encoder_parameter is not None else token_embeddings.dtype
-        projected_audio, audio_embedding_lengths = self.sound_und_model(
-            audio_features=audio_arguments["audio_features"].to(
-                device=token_embeddings.device,
-                dtype=encoder_dtype,
-            ),
-            audio_feature_lengths=audio_arguments["audio_feature_lengths"].to(device=token_embeddings.device),
-            audio_token_lengths=audio_arguments["audio_token_lengths"].to(device=token_embeddings.device),
-        )
-        projected_audio = projected_audio.to(device=token_embeddings.device, dtype=token_embeddings.dtype)
-        merged_embeddings = merge_projected_audio_embeddings(
-            input_ids,
-            token_embeddings,
-            projected_audio,
-            audio_embedding_lengths.to(device=token_embeddings.device),
-            audio_arguments["audio_sample_token_lengths"].to(device=token_embeddings.device),
-            int(audio_token_id),
-        )
+        local_audio_group = getattr(self, "_cosmos_cp_local_audio_group", None)
+        # Only opt in if encoding a clip is independent of the other clips in the batch.
+        # Check at forward time because a frozen encoder can stay in eval while its projector trains.
+        if local_audio_group is not None and getattr(self.sound_und_model, "supports_span_local_audio", False):
+            # Only ``parallelize.apply_cp`` sets the group, on a model whose complete row reaches this
+            # forward and is sliced across the context-parallel group at decoder entry.
+            audio_sample_token_lengths = audio_arguments["audio_sample_token_lengths"].to(device=input_ids.device)
+            actual_sample_tokens = (input_ids == int(audio_token_id)).sum(dim=1)  # [B]
+            # Checked on the device: comparing on the host would wait for the GPU once per micro-step.
+            torch._assert_async(
+                (actual_sample_tokens == audio_sample_token_lengths.to(actual_sample_tokens.dtype)).all(),
+                "audio placeholder count must match audio_sample_token_lengths for every text row",
+            )
+            merged_embeddings = merge_audio_embeddings(
+                input_ids,
+                token_embeddings,
+                _span_local_audio_embeddings(
+                    self,
+                    input_ids,
+                    audio_arguments["audio_features"].to(device=token_embeddings.device, dtype=encoder_dtype),
+                    audio_arguments["audio_feature_lengths"].to(device=token_embeddings.device),
+                    audio_arguments["audio_token_lengths"].to(device=token_embeddings.device),
+                    int(audio_token_id),
+                    local_audio_group,
+                    token_embeddings.dtype,
+                ),
+                int(audio_token_id),
+            )
+        else:
+            projected_audio, audio_embedding_lengths = self.sound_und_model(
+                audio_features=audio_arguments["audio_features"].to(
+                    device=token_embeddings.device,
+                    dtype=encoder_dtype,
+                ),
+                audio_feature_lengths=audio_arguments["audio_feature_lengths"].to(device=token_embeddings.device),
+                audio_token_lengths=audio_arguments["audio_token_lengths"].to(device=token_embeddings.device),
+            )
+            projected_audio = projected_audio.to(device=token_embeddings.device, dtype=token_embeddings.dtype)
+            merged_embeddings = merge_projected_audio_embeddings(
+                input_ids,
+                token_embeddings,
+                projected_audio,
+                audio_embedding_lengths.to(device=token_embeddings.device),
+                audio_arguments["audio_sample_token_lengths"].to(device=token_embeddings.device),
+                int(audio_token_id),
+            )
 
         position_ids = _get_bound_argument(bound_arguments, original_signature, "position_ids")
         if position_ids is None:

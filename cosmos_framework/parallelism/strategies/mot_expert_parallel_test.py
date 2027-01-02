@@ -20,7 +20,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,7 +30,7 @@ import torch.distributed as dist
 from safetensors.torch import save_file
 from torch import nn
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from cosmos_framework.callbacks.grad_clip import (
     _clip_grads_with_global_norm,
@@ -65,6 +67,7 @@ from cosmos_framework.parallelism.strategies.mot import (
     apply_compile,
     apply_ep,
     apply_fsdp,
+    parallelize_unified_mot,
 )
 from cosmos_framework.trainer.optimization.aux_optimizer_utils import split_orthogonalizable_params
 from cosmos_framework.trainer.optimization.optimizer_factory import (
@@ -199,19 +202,40 @@ def cuda_parallel_dims(cuda_device: torch.device) -> Iterator[ParallelDims]:
         dist.destroy_process_group()
 
 
+@pytest.fixture(scope="module")
+def cuda_hsdp_parallel_dims(cuda_parallel_dims: ParallelDims) -> ParallelDims:
+    """EP 2 with the experts replicated (HSDP) over 2 expert replicas, on the same process group."""
+    if cuda_parallel_dims.world_size != 4:
+        pytest.skip("The expert replicate axis needs 4 processes")
+    dims = ParallelDims(world_size=4, ep=2, dp_replicate_with_ep=2)
+    dims.build_meshes(device_type="cuda")
+    return dims
+
+
+def _expert_layout_dims(request: pytest.FixtureRequest, expert_layout: str) -> ParallelDims:
+    """The EP fixture for ``expert_layout``: experts FSDP-sharded only, or HSDP across expert replicas."""
+    return request.getfixturevalue("cuda_hsdp_parallel_dims" if expert_layout == "hsdp" else "cuda_parallel_dims")
+
+
+_EXPERT_LAYOUTS = pytest.mark.parametrize("expert_layout", ["fsdp", "hsdp"])
+
+
 @pytest.mark.parametrize(
     ("empty_rank", "storage_dtype"),
     [(False, torch.float32), (True, torch.float32), (False, torch.bfloat16)],
     ids=["fp32-storage", "empty-rank", "bf16-storage"],
 )
+@_EXPERT_LAYOUTS
 @pytest.mark.L1
 @pytest.mark.GPU
 def test_ep_fsdp_matches_global_average(
-    cuda_parallel_dims: ParallelDims,
+    request: pytest.FixtureRequest,
     cuda_device: torch.device,
     empty_rank: bool,
     storage_dtype: torch.dtype,
+    expert_layout: str,
 ) -> None:
+    cuda_parallel_dims = _expert_layout_dims(request, expert_layout)
     torch.manual_seed(0)
     model = nn.Module()
     model.model = nn.Module()
@@ -486,6 +510,24 @@ def _routed_ep_steps(
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_compiled_ep_refuses_selective_checkpointing() -> None:
+    """Compiled EP blocks inside a selective checkpoint can corrupt saved outputs; refused before EP is applied."""
+    parallel_dims = cast(ParallelDims, SimpleNamespace(ep_enabled=True, cp_enabled=False, dp_enabled=False))
+    with patch("cosmos_framework.parallelism.strategies.mot.apply_ep") as ep:
+        with pytest.raises(ValueError, match="does not support selective activation checkpointing"):
+            parallelize_unified_mot(
+                nn.Module(),
+                parallel_dims,
+                CompileConfig(enabled=True),
+                ActivationCheckpointingConfig(mode="selective"),
+                sequence_cp_installer=lambda *_: None,
+                replicated_cp_installer=lambda *_: None,
+            )
+    ep.assert_not_called()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_ep_compile_keeps_parameter_names() -> None:
     """Compiling decoder blocks under EP leaves every parameter name as it is.
 
@@ -637,16 +679,22 @@ def test_ep_compile_matches_eager_under_selective_ac(
     assert unique_graphs > 0
 
 
+@_EXPERT_LAYOUTS
 @pytest.mark.L1
 @pytest.mark.GPU
 def test_ep_block_unit_holds_experts_on_the_expert_fsdp_mesh(
-    cuda_parallel_dims: ParallelDims, cuda_device: torch.device
+    request: pytest.FixtureRequest, cuda_device: torch.device, expert_layout: str
 ) -> None:
     """Each MoE block is one FSDP unit with a dense and an expert param group, as in torchtitan.
 
     The experts keep the layout DION2's row-shard step and the checkpoint loader expect:
-    EP on dim 0 and FSDP on the input-feature dim 2 over the ``moe_mesh`` axes.
+    EP on dim 0 and FSDP on the input-feature dim 2 over the ``moe_mesh`` axes, replicated across
+    expert replicas under HSDP.
     """
+    cuda_parallel_dims = _expert_layout_dims(request, expert_layout)
+    hsdp = expert_layout == "hsdp"
+    expert_mesh_names = ("dp_replicate", "dp_shard", "ep") if hsdp else ("dp_shard", "ep")
+    expert_placements = (Replicate(), Shard(2), Shard(0)) if hsdp else (Shard(2), Shard(0))
     model = _ep_fsdp_stack(cuda_parallel_dims, cuda_device, ac_mode="selective")
     for layer in model.model.layers:
         assert isinstance(layer, FSDPModule)
@@ -655,10 +703,10 @@ def test_ep_block_unit_holds_experts_on_the_expert_fsdp_mesh(
             assert not isinstance(experts, FSDPModule)
             for param in experts.parameters():
                 assert isinstance(param, DTensor)
-                assert param.device_mesh.mesh_dim_names == ("dp_shard", "ep")
-                assert param.placements == (Shard(2), Shard(0))
+                assert param.device_mesh.mesh_dim_names == expert_mesh_names
+                assert param.placements == expert_placements
         assert all(
-            not isinstance(param, DTensor) or param.device_mesh.mesh_dim_names != ("dp_shard", "ep")
+            not isinstance(param, DTensor) or param.device_mesh.mesh_dim_names != expert_mesh_names
             for name, param in layer.named_parameters()
             if ".experts." not in name
         )
@@ -716,15 +764,24 @@ def test_ep_rejects_fp16_reduction_on_one_rank_shard_groups(
         apply_fsdp(model, parallel_dims, mp_policy=mp_policy)
 
 
-@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize(
+    ("inference", "dp_replicate_with_ep"), [(False, 1), (True, 1), (False, 2)], ids=["training", "inference", "hsdp"]
+)
 @pytest.mark.L1
 @pytest.mark.GPU
 def test_checkpoint_expert_shards_match_parameters(
-    cuda_parallel_dims: ParallelDims, cuda_device: torch.device, inference: bool, tmp_path: Path
+    cuda_parallel_dims: ParallelDims,
+    cuda_device: torch.device,
+    inference: bool,
+    dp_replicate_with_ep: int,
+    tmp_path: Path,
 ) -> None:
+    if dp_replicate_with_ep > 1 and cuda_parallel_dims.world_size != 4:
+        pytest.skip("The expert replicate axis needs 4 processes")
     dims = ParallelDims(
         world_size=cuda_parallel_dims.world_size,
         ep=2,
+        dp_replicate_with_ep=dp_replicate_with_ep,
         dp_shard=1 if inference else -1,
         cp=2 if inference else 1,
         enable_inference_mode=inference,
@@ -863,11 +920,12 @@ def _recipe_training_step(parallel_dims: ParallelDims, device: torch.device, com
     )
 
 
+@_EXPERT_LAYOUTS
 @pytest.mark.parametrize("compile_blocks", [False, True], ids=["eager", "compiled"])
 @pytest.mark.L1
 @pytest.mark.GPU
 def test_ep_recipe_training_step_trains_the_experts(
-    cuda_parallel_dims: ParallelDims, cuda_device: torch.device, compile_blocks: bool
+    request: pytest.FixtureRequest, cuda_device: torch.device, compile_blocks: bool, expert_layout: str
 ) -> None:
     """Under EP, one step of the recipe's training stack must train the gen experts as without EP.
 
@@ -877,6 +935,7 @@ def test_ep_recipe_training_step_trains_the_experts(
     gradient equal to the EP-free reference, expert mesh norm, optimizer update -- so the first failure
     names the stage that loses the experts' training.
     """
+    cuda_parallel_dims = _expert_layout_dims(request, expert_layout)
     reference_dims = ParallelDims(world_size=cuda_parallel_dims.world_size)
     reference_dims.build_meshes(device_type="cuda")
     expected = _recipe_training_step(reference_dims, cuda_device, compile_blocks)
@@ -896,7 +955,8 @@ def test_ep_recipe_training_step_trains_the_experts(
             f"{name}: EP gradient differs from the reference by {error} "
             f"(reference norm {torch.linalg.vector_norm(reference)}, EP norm {torch.linalg.vector_norm(actual.grads[name])})"
         )
-    assert actual.mesh_norms.get("dp_shard-ep", 0.0) > 0, f"GradClip expert mesh norm: {actual.mesh_norms}"
+    expert_mesh = "-".join(cuda_parallel_dims.moe_mesh.mesh_dim_names or ())
+    assert actual.mesh_norms.get(expert_mesh, 0.0) > 0, f"GradClip expert mesh norm: {actual.mesh_norms}"
     for name in expert_names:
         assert torch.linalg.vector_norm(expected.updates[name]) > 0, f"{name}: the reference step left it unchanged"
         assert torch.linalg.vector_norm(actual.updates[name]) > 0, f"{name}: the EP step left it unchanged"

@@ -9,14 +9,21 @@ main ``T``, beside their subject ``cosmos_framework.trainer.trainer`` (``Context
 in ``task_records/RF-056-UMB-UA1.md``.
 """
 
+import dataclasses
+import gc
+import weakref
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 import torch.distributed as dist
+from omegaconf import OmegaConf
 
 from cosmos_framework.runtime import device
+from cosmos_framework.trainer.executor import Executor
+from cosmos_framework.trainer.pipelines.mot.config import MoTExecutorConfig
+from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
 from cosmos_framework.trainer.trainer import (
     ContextParallelDataWindow,
     StepBatch,
@@ -49,9 +56,10 @@ def _make_window_trainer(cp_size: int = 2) -> tuple[Trainer, Any]:
     # RF-056 Q-50 adaptation (UA1's TR-STEP-4 split): the trainer reads the window slot from its executor and the
     # parallel dims and config from the executor's pipeline; the legacy model object stands in for both.
     model.pipeline = model
-    # The release-mode hooks of the base Executor: no host-batch copy, nothing family-specific to restore.
+    # The release-mode hooks of the base Executor: release off, no host-batch copy, nothing family-specific to restore.
     model.cp_host_batch_needs_private_copy = lambda host_batch: False
     model.restore_released_callback_inputs = lambda callback_batch, host_batch, prepared_batch: None
+    model.releases_cp_raw_batch_after_preprocessing = False
     trainer.executor = model
     return trainer, model
 
@@ -89,7 +97,7 @@ def test_context_parallel_fetch_is_release_unaware(
     advance with no release awareness.
     """
     trainer, model = _make_window_trainer(cp_size=2)
-    model.config = SimpleNamespace(release_cp_raw_batch_after_preprocessing=True)
+    model.releases_cp_raw_batch_after_preprocessing = True
     raw_video = torch.zeros(1, 3, 2, 4, 4, dtype=torch.uint8)  # [B,C,T,H,W]
     host_batch = {"video": raw_video, "dataset_name": "host"}
     dataloader_iter = _CountingIterator([host_batch])
@@ -119,7 +127,7 @@ def test_context_parallel_fetch_is_release_unaware(
 def test_next_step_batch_routes_release_mode_batches(monkeypatch: pytest.MonkeyPatch, media_key: str) -> None:
     """StepBatch encapsulates host retention, CUDA transfer, and callback merging."""
     trainer, model = _make_window_trainer(cp_size=2)
-    model.config = SimpleNamespace(release_cp_raw_batch_after_preprocessing=True)
+    model.releases_cp_raw_batch_after_preprocessing = True
     raw_vision = torch.zeros(1, 3, 2, 4, 4, dtype=torch.uint8)  # [B,C,T,H,W]
     host_batch = {media_key: raw_vision, "dataset_name": "host"}
     dataloader_iter = _CountingIterator([host_batch])
@@ -160,7 +168,7 @@ def test_next_step_batch_routes_release_mode_batches(monkeypatch: pytest.MonkeyP
 def test_next_step_batch_routes_executor_restore_to_callback_batches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Later slots build callback batches from host + prepared and let the executor restore what it released."""
     trainer, model = _make_window_trainer(cp_size=2)
-    model.config = SimpleNamespace(release_cp_raw_batch_after_preprocessing=True)
+    model.releases_cp_raw_batch_after_preprocessing = True
     host_batch = {"video": torch.zeros(1, 3, 2, 4, 4, dtype=torch.uint8), "sensor": [[1, 2], [3]], "name": "host"}
     calls: list[tuple[Any, Any]] = []
 
@@ -217,7 +225,7 @@ def test_next_step_batch_non_cp_returns_step_batch(monkeypatch: pytest.MonkeyPat
 def test_next_step_batch_finalize_stores_prepared_batch(monkeypatch: pytest.MonkeyPatch) -> None:
     """StepBatch.finalize() stores the prepared batch at slot 0 in release mode."""
     trainer, model = _make_window_trainer(cp_size=2)
-    model.config = SimpleNamespace(release_cp_raw_batch_after_preprocessing=True)
+    model.releases_cp_raw_batch_after_preprocessing = True
     host_batch = {"video": torch.zeros(1), "dataset_name": "host"}
     dataloader_iter = _CountingIterator([host_batch])
     monkeypatch.setattr(dist, "get_backend", lambda group: dist.Backend.GLOO)
@@ -335,7 +343,7 @@ def test_move_host_batch_out_of_shared_memory_top_level_tuple_leaves_no_shared_t
 def test_next_step_batch_release_mode_moves_host_batch_out_of_shared_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     """The release window keeps a private host copy, made only after the device copy of the original has finished."""
     trainer, model = _make_window_trainer(cp_size=2)
-    model.config = SimpleNamespace(release_cp_raw_batch_after_preprocessing=True)
+    model.releases_cp_raw_batch_after_preprocessing = True
     video = torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 4, 4).share_memory_()  # [B,C,T,H,W]
     host_batch = {"video": video, "radar": [[torch.ones(2, 2).share_memory_()]], "dataset_name": "host"}
     asked: list[Any] = []
@@ -373,7 +381,7 @@ def test_next_step_batch_release_mode_keeps_shared_host_batch_unless_executor_as
 ) -> None:
     """A release-mode batch the executor does not flag (camera-only) gets no stream synchronize and no host clone."""
     trainer, model = _make_window_trainer(cp_size=2)
-    model.config = SimpleNamespace(release_cp_raw_batch_after_preprocessing=True)
+    model.releases_cp_raw_batch_after_preprocessing = True
     video = torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 4, 4).share_memory_()  # [B,C,T,H,W]
     host_batch = {"video": video, "dataset_name": "host"}
     synchronized: list[bool] = []
@@ -391,3 +399,106 @@ def test_next_step_batch_release_mode_keeps_shared_host_batch_unless_executor_as
     assert synchronized == []
     assert step0._host_raw is host_batch and trainer._cp_data_window.batch is host_batch
     assert host_batch["video"] is video and video.is_shared()
+
+
+@dataclasses.dataclass
+class _PipelineConfigWithoutReleaseField:
+    other: int = 0
+
+
+class _ExecutorWithoutRelease(Executor):
+    """A family executor (reasoner, DiT, tokenizer) whose pipeline config does not declare the release field."""
+
+    def training_step(self, data_batch: dict[str, Any], iteration: int) -> tuple[dict[str, Any], torch.Tensor]:
+        raise NotImplementedError
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("family", ["without_release_field", "mot"])
+def test_next_step_batch_frees_the_cp_window_batch_without_garbage_collection(
+    monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    """Routing a CP window must not keep the step's batch alive until the next cyclic garbage collection.
+
+    The trainer used to probe ``pipeline.config.release_cp_raw_batch_after_preprocessing`` every step. On a structured
+    ``DictConfig`` without the key, OmegaConf raises and catches an error whose traceback pins the calling frames, the
+    batch included, until ``gc.collect()``: ~3.6 GiB per step with ``manual_gc``. Release mode is now the executor's
+    answer, and neither the base executor nor the MoT executor (on its real structured config) probes a missing key.
+    """
+    trainer, _ = _make_window_trainer(cp_size=2)
+    cp_mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: object())
+    pipeline = SimpleNamespace(
+        parallel_dims=SimpleNamespace(cp_enabled=True, cp_mesh=cp_mesh),
+        config=OmegaConf.structured(_PipelineConfigWithoutReleaseField),  # structured, without the key
+    )
+    executor: Executor
+    if family == "mot":
+        # The real MoT release hooks; its constructor (tokenizers, samplers) is not needed for routing.
+        executor = object.__new__(MoTPipelineExecutor)
+        executor.pipeline = pipeline
+        executor.config = OmegaConf.structured(MoTExecutorConfig(), flags={"allow_objects": True})
+    else:
+        executor = _ExecutorWithoutRelease(pipeline, config=OmegaConf.structured(_PipelineConfigWithoutReleaseField))
+    executor._cp_window_slot = 0  # type: ignore[attr-defined]
+    trainer.executor = executor
+    monkeypatch.setattr(dist, "get_backend", lambda group: dist.Backend.GLOO)
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group: None)
+    monkeypatch.setattr(device, "to", lambda data, **kw: data)
+
+    gc.collect()
+    gc.disable()
+    try:
+        video = torch.zeros(1, 3, 2, 4, 4, dtype=torch.uint8)  # [B,C,T,H,W]
+        released = weakref.ref(video)
+        dataloader_iter = _CountingIterator([{"video": video}])
+        del video
+        for slot in range(2):
+            executor._cp_window_slot = slot
+            step_batch, stop = trainer._next_step_batch(dataloader_iter)
+            assert not stop and step_batch is not None
+            assert step_batch._host_raw is None  # no release mode for this family
+            del step_batch
+        assert not trainer._cp_data_window.active
+        del dataloader_iter
+        # Freed by reference counting, without waiting for a cyclic collection.
+        assert released() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(("pipeline_release", "executor_release"), [(False, True), (True, False)])
+def test_next_step_batch_follows_the_executors_release_flag(
+    monkeypatch: pytest.MonkeyPatch, pipeline_release: bool, executor_release: bool
+) -> None:
+    """``executor.config.release_cp_raw_batch_after_preprocessing`` may be overridden alone (see mot/config_test.py).
+
+    The executor drops the raw inputs when its own flag is set, so the trainer must keep the host batch exactly then,
+    whatever ``model.config`` says.
+    """
+    trainer, _ = _make_window_trainer(cp_size=2)
+    cp_mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: object())
+    pipeline = SimpleNamespace(
+        parallel_dims=SimpleNamespace(cp_enabled=True, cp_mesh=cp_mesh),
+        config=SimpleNamespace(release_cp_raw_batch_after_preprocessing=pipeline_release),
+    )
+    # The real MoT executor's release hooks; its constructor (tokenizers, samplers) is not needed for routing.
+    executor = object.__new__(MoTPipelineExecutor)
+    executor.pipeline = pipeline
+    executor.config = OmegaConf.structured(
+        MoTExecutorConfig(release_cp_raw_batch_after_preprocessing=executor_release), flags={"allow_objects": True}
+    )
+    executor._cp_window_slot = 0
+    trainer.executor = executor
+    monkeypatch.setattr(dist, "get_backend", lambda group: dist.Backend.GLOO)
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group: None)
+    monkeypatch.setattr(device, "to", lambda data, **kw: data)
+    host_batch = {"video": torch.zeros(1, 3, 2, 4, 4, dtype=torch.uint8)}  # [B,C,T,H,W]
+
+    step0, stop = trainer._next_step_batch(_CountingIterator([host_batch]))
+
+    assert not stop and step0 is not None
+    assert executor.releases_cp_raw_batch_after_preprocessing is executor_release
+    assert (step0._host_raw is host_batch) is executor_release

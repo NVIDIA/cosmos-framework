@@ -22,6 +22,7 @@ from cosmos_framework.inference.loading.mot import (
     load_mot_network,
 )
 from cosmos_framework.inference.loading.mot_test import _write_snapshot_metadata
+from cosmos_framework.runtime.transforms.applied_quantization import applied_quantization_labels
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -88,6 +89,7 @@ def test_complete_native_checkpoint_loads_every_tensor(tmp_path: Path, dtype: to
     assert model.inference_dtype is dtype
     assert model.parallel_dims is None
     assert not model.training
+    assert applied_quantization_labels(model) == ()
     assert all(not parameter.requires_grad for parameter in model.parameters())
     assert all(not buffer.is_meta and torch.isfinite(buffer).all() for buffer in model.buffers())
 
@@ -252,12 +254,15 @@ def test_fp8_loading_and_finalization_preserve_prepared_parameter_identity(tmp_p
     model = build_mot_network(snapshot, device="meta", dtype=torch.bfloat16)
     targets = prepare_published_quantization(model, snapshot)
     assert len(targets) == 2
+    # Prepared is not applied: the marker the FLOP accounting reads appears only once every FP8 weight is loaded.
+    assert applied_quantization_labels(model) == ()
     model.to_empty(device="cpu")
     model.init_weights(buffer_device=torch.device("cpu"))
     parameters = dict(model.named_parameters())
     load_diffusers_weights(model, snapshot)
     assert all(model.get_parameter(name) is value for name, value in parameters.items())
     assert finalize_published_quantization(model, snapshot) == targets
+    assert applied_quantization_labels(model) == ("modelopt_fp8",)
     assert all(model.get_parameter(name) is value for name, value in parameters.items())
     assert all(not value.is_meta for value in model.parameters())
 

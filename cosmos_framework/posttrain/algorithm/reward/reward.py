@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -136,6 +137,8 @@ class RewardProviderSpec:
     semantic_identity: Mapping[str, object] = field(default_factory=dict)
     is_remote: bool = False
     token_term_names: tuple[str, ...] = ()
+    # Opt in only if each answer scores the same alone and one instance supports concurrent calls.
+    independent: bool = False
     identity_hash: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -172,6 +175,8 @@ class RewardProviderSpec:
             raise ValueError(f"reward provider revision must be a non-empty string, got {self.revision!r}")
         if not isinstance(self.is_remote, bool):
             raise TypeError(f"reward provider is_remote must be a bool, got {self.is_remote!r}")
+        if not isinstance(self.independent, bool):
+            raise TypeError(f"reward provider independent must be a bool, got {self.independent!r}")
         semantic_identity = _freeze_semantic_identity(self.semantic_identity)
         object.__setattr__(self, "semantic_identity", semantic_identity)
         object.__setattr__(self, "identity_hash", _semantic_identity_hash(semantic_identity))
@@ -313,12 +318,11 @@ class BoundRewardProvider:
         spec: RewardProviderSpec,
         provider: RewardProvider,
     ) -> None:
-        evaluate = getattr(provider, "evaluate", None)
-        if not callable(evaluate):
+        if not callable(getattr(provider, "evaluate", None)):
             raise TypeError(
                 f"reward provider factory for {provider_name!r} returned {type(provider).__name__} without evaluate()"
             )
-        self._evaluate = evaluate
+        self._evaluate = provider.evaluate
         self._term_names = frozenset(spec.term_names)
         self._token_term_names = frozenset(spec.token_term_names)
         self._diagnostic_names = frozenset(spec.diagnostic_names)
@@ -455,7 +459,12 @@ class RewardProviderCatalog(Mapping[str, RewardProviderSpec]):
 
 DEFAULT_REWARD_PROVIDER_CATALOG = RewardProviderCatalog(
     {
-        name: RewardProviderSpec(factory=partial(map_candidates, spec.fn), needs=spec.needs)
+        name: RewardProviderSpec(
+            factory=partial(map_candidates, spec.fn),
+            needs=spec.needs,
+            # Other built-ins need task-specific input validation or isolated execution.
+            independent=name in {"exact_match", "nonempty", "constant"},
+        )
         for name, spec in RULE_REWARDS.items()
     }
 )
@@ -493,13 +502,13 @@ def resolve_reward_provider_catalog(factory_path: str = "") -> RewardProviderCat
     if not factory_path:
         return DEFAULT_REWARD_PROVIDER_CATALOG
 
-    # Keep the reward contract import-light. This utility imports torch, but only driver/actor setup
-    # needs dynamic authoring; importing algorithm.reward for a manifest descriptor should not.
-    from cosmos_framework.runtime.serialization import load_callable
-
+    # The Harbor submit host validates catalogs without the trainer's torch dependencies.
+    module, _, attribute = factory_path.rpartition(".")
+    if not module or not attribute:
+        raise ValueError(f"cannot load reward provider catalog factory {factory_path!r}: expected module.callable")
     try:
-        factory = load_callable(factory_path)
-    except (AssertionError, AttributeError, ImportError, ModuleNotFoundError) as error:
+        factory = getattr(importlib.import_module(module), attribute)
+    except (AttributeError, ImportError) as error:
         raise ValueError(f"cannot load reward provider catalog factory {factory_path!r}: {error}") from error
     if not callable(factory):
         raise TypeError(f"reward provider catalog factory {factory_path!r} is not callable")

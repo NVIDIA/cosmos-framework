@@ -126,9 +126,6 @@ def test_projected_nixl_payloads_and_phase_boundaries(
     ray = SimpleNamespace(put=put, get=get, experimental=experimental)
     monkeypatch.setitem(sys.modules, "ray", ray)
     monkeypatch.setitem(sys.modules, "ray.experimental", experimental)
-    monkeypatch.setitem(
-        sys.modules, "vllm.distributed.weight_transfer.sharded_rdt_common", SimpleNamespace(ALLOWED_OPS={"narrow"})
-    )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: synced.append(clock.now))

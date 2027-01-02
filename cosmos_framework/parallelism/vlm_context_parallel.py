@@ -167,6 +167,15 @@ def prepare_context_parallel_batch(
     return output
 
 
+def local_token_span(length: int, group: dist.ProcessGroup) -> tuple[int, int]:
+    """Start and width of the contiguous slice of a ``length``-token row that this CP rank forwards.
+
+    The decoder slice (:func:`shard_decoder_inputs`) and span-local media encoding use the same span.
+    """
+    local_length = length // dist.get_world_size(group)
+    return dist.get_rank(group) * local_length, local_length
+
+
 def shard_decoder_inputs(
     inputs: dict[str, Any], group: dist.ProcessGroup, *, position_axes: int | None, clone_embeddings: bool = False
 ) -> dict[str, Any]:
@@ -191,8 +200,7 @@ def shard_decoder_inputs(
     expected_shape = (1, length) if position_axes is None else (position_axes, 1, length)
     if length % size or not isinstance(positions, torch.Tensor) or positions.shape != expected_shape:
         raise ValueError("CP requires divisible tokens and complete native positions")
-    local_length = length // size
-    start = dist.get_rank(group) * local_length
+    start, local_length = local_token_span(length, group)
     section = slice(start, start + local_length)
     output = dict(inputs)
     # This eager CP boundary precedes compiled decoder blocks. Contiguous slices

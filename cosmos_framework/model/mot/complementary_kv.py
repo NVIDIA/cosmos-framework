@@ -41,6 +41,10 @@ def complementary_basis(weight: torch.Tensor, heads: int, rank: int, seed: int) 
         z = z - q @ (q.T @ z)
         z = z - q @ (q.T @ z)
         basis = torch.linalg.qr(z, mode="reduced").Q.T
+        if rank == w.shape[1] - q.shape[1]:
+            # At full complementary rank the last QR vector can amplify roundoff in the row space.
+            # Remove that component without rotating the sampled basis or drawing more random values.
+            basis = basis - (basis @ q) @ q.T
         torch.testing.assert_close(basis @ basis.T, torch.eye(rank, device=w.device, dtype=w.dtype))
         torch.testing.assert_close(
             w @ basis.T,

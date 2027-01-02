@@ -35,6 +35,7 @@ def test_pipeline_uses_registered_factory_before_transforms_and_materialization(
     config = _high_level_config(_TinyLanguageModel, tokenizer_temporal_factor=12)
     config.lora_enabled = True
     config.lora_rank, config.lora_alpha, config.lora_target_modules = 2, 4, ["proj"]
+    config.lora_expert_rank, config.lora_expert_alpha = 0, 0.0
     config.quantization = SimpleNamespace(modelopt_fp8_checkpoint_path="fp8", modelopt_fp8_target_fqns=["proj"])
     # The default resident placement; CPU initialization is the offloading frontend's opt-in.
     config.parallelism = ParallelismConfig()
@@ -72,7 +73,13 @@ def test_pipeline_uses_registered_factory_before_transforms_and_materialization(
 
     def lora(net: torch.nn.Module, **kwargs: Any) -> torch.nn.Module:
         assert net.pad_for_cuda_graphs is True
-        assert kwargs == {"lora_rank": 2, "lora_alpha": 4, "lora_target_modules": ["proj"]}
+        assert kwargs == {
+            "lora_rank": 2,
+            "lora_alpha": 4,
+            "lora_target_modules": ["proj"],
+            "lora_expert_rank": 0,
+            "lora_expert_alpha": 0.0,
+        }
         assert all(p.device.type == "meta" for p in net.parameters())
         events.append("lora")
         return net

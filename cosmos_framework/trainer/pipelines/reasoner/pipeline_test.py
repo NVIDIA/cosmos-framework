@@ -191,3 +191,58 @@ def test_from_model_rejects_a_grouped_gemm_it_cannot_apply() -> None:
         nn.Linear(2, 2), config=ReasonerPipelineConfig(), hf_config=SimpleNamespace()
     )
     assert pipeline.config.moe.grouped_gemm == "torch"
+
+
+def _reasoner_shaped_model(*, sound: bool) -> nn.Module:
+    """The attribute layout phase_timing_targets looks for: language_model + visual(.patch_embed), sound encoder."""
+    inner = nn.Module()
+    inner.language_model = nn.Linear(2, 2)
+    inner.visual = nn.Module()
+    inner.visual.patch_embed = nn.Linear(2, 2)
+    model = nn.Module()
+    model.model = inner
+    if sound:
+        model.sound_und_model = nn.Module()
+        model.sound_und_model.encoder = nn.Module()
+        model.sound_und_model.encoder.encoder = nn.Module()
+        model.sound_und_model.encoder.encoder.conv2d1 = nn.Conv2d(1, 1, 3)
+    return model
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_phase_timing_targets_name_the_encoders_and_decoder() -> None:
+    from cosmos_framework.model.reasoner.qwen3_vl import single_vision_forward
+    from cosmos_framework.runtime.profiling.method_timer import GradMark
+
+    model = _reasoner_shaped_model(sound=True)
+    forward, backward = ReasonerPipeline.phase_timing_targets(SimpleNamespace(model=model))
+    inner, sound = model.model, model.sound_und_model.encoder
+    assert forward == {
+        "sound_fwd": (sound, "forward"),
+        "vision_fwd": (inner.visual, "forward"),
+        "vision_exchange_fwd": (single_vision_forward, "exchange_visual_tokens"),
+        "decoder_fwd": (inner.language_model, "forward"),
+    }
+    assert backward == {
+        "sound_bwd": ([GradMark(sound, "forward")], [GradMark(sound.encoder.conv2d1, "forward")]),
+        "decoder_bwd": (
+            [GradMark(inner.language_model, "forward")],
+            [GradMark(inner.language_model, "forward", "inputs_embeds")],
+        ),
+        "vision_exchange_bwd": (
+            [GradMark(single_vision_forward, "exchange_visual_tokens")],
+            [GradMark(single_vision_forward, "exchange_visual_tokens", 0)],
+        ),
+        "vision_bwd": ([GradMark(inner.visual, "forward")], [GradMark(inner.visual.patch_embed, "forward")]),
+    }
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_phase_timing_targets_leave_out_parts_the_model_lacks() -> None:
+    forward, backward = ReasonerPipeline.phase_timing_targets(
+        SimpleNamespace(model=_reasoner_shaped_model(sound=False))
+    )
+    assert "sound_fwd" not in forward and "sound_bwd" not in backward
+    assert ReasonerPipeline.phase_timing_targets(SimpleNamespace(model=nn.Linear(2, 2))) == ({}, {})

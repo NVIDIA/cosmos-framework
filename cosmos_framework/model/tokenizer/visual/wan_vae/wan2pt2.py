@@ -20,6 +20,9 @@ from einops import rearrange
 
 from cosmos_framework.data.generator.processors.image_resize import get_vision_data_resolution
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import (
+    active_generation_flop_stats,
+)
 
 # For sequential decoding, CACHE_T is the number of frames to cache.
 CACHE_T = 2
@@ -937,6 +940,34 @@ class WanVAE_(nn.Module):
         feat_cache: list[torch.Tensor | None],  # entries: [B,C_cache,T_cache,H_cache,W_cache]
         scale: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, list[torch.Tensor | None]]:  # ([B,z_dim,T_latent,H//8,W//8], cache)
+        """Encode one chunk and, when a FLOP recorder is installed, record its executed shape and timing."""
+        stats = active_generation_flop_stats()
+        if stats is None:
+            return self._dispatch_encode_chunk(x_chunk, feat_cache, scale)
+        stats.mark_vae_start("vae_encoder", x_chunk.device)
+        stats.record_wan_vae_encode_chunk(
+            batch=x_chunk.shape[0],
+            frames=x_chunk.shape[2],
+            height=x_chunk.shape[3] * 2,  # the chunk is patchified 2x2: pixel size is twice the patch grid
+            width=x_chunk.shape[4] * 2,
+            prime=feat_cache[0] is None,
+            dim=self.dim,
+            z_dim=self.z_dim,
+            dim_mult=self.dim_mult,
+            num_res_blocks=self.num_res_blocks,
+            temperal_downsample=self.temperal_downsample,
+        )
+        try:
+            return self._dispatch_encode_chunk(x_chunk, feat_cache, scale)
+        finally:
+            stats.mark_vae_end("vae_encoder", x_chunk.device)
+
+    def _dispatch_encode_chunk(
+        self,
+        x_chunk: torch.Tensor,  # [B,12,T,H_patch,W_patch]
+        feat_cache: list[torch.Tensor | None],  # entries: [B,C_cache,T_cache,H_cache,W_cache]
+        scale: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, list[torch.Tensor | None]]:  # ([B,z_dim,T_latent,H//8,W//8], cache)
         """Encode one patchified temporal chunk through AOT or eager execution.
 
         If AOT-compiled chunk functions are installed, the function is looked
@@ -1180,6 +1211,33 @@ class WanVAE_(nn.Module):
         return decoded  # [B,3,T,H,W]
 
     def _run_decode_chunk(
+        self,
+        x_chunk: torch.Tensor,  # [B,z_dim,1,H_latent,W_latent]
+        feat_cache: list[torch.Tensor | None],
+        first_chunk: bool,
+    ) -> torch.Tensor:  # [B,12,T_chunk,H_latent*8,W_latent*8]
+        """Decode one latent frame and, when a FLOP recorder is installed, record its executed shape and timing."""
+        stats = active_generation_flop_stats()
+        if stats is None:
+            return self._dispatch_decode_chunk(x_chunk, feat_cache, first_chunk)
+        stats.mark_vae_start("vae_decoder", x_chunk.device)
+        stats.record_wan_vae_decode_chunk(
+            batch=x_chunk.shape[0],
+            height_latent=x_chunk.shape[3],
+            width_latent=x_chunk.shape[4],
+            first_chunk=first_chunk,
+            dim=self.decoder.dim,
+            z_dim=self.decoder.z_dim,
+            dim_mult=self.decoder.dim_mult,
+            num_res_blocks=self.decoder.num_res_blocks,
+            temperal_upsample=self.decoder.temperal_upsample,
+        )
+        try:
+            return self._dispatch_decode_chunk(x_chunk, feat_cache, first_chunk)
+        finally:
+            stats.mark_vae_end("vae_decoder", x_chunk.device)
+
+    def _dispatch_decode_chunk(
         self,
         x_chunk: torch.Tensor,  # [B,z_dim,1,H_latent,W_latent]
         feat_cache: list[torch.Tensor | None],

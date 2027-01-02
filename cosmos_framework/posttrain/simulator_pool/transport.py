@@ -51,6 +51,8 @@ def pool_api(pool: Pool, token: str | None = None) -> Api:
                     worker_group=str(body.get("worker_group") or ""),
                     held=body.get("held"),
                     readings=body.get("readings"),
+                    cpu_memory_mib=body.get("cpu_memory_mib"),
+                    held_cpu_memory_mib=body.get("held_cpu_memory_mib"),
                 )
         return None
 
@@ -65,7 +67,9 @@ def worker_api(worker: Worker) -> Api:
             case "GET", ["status"]:
                 return worker.status()
             case "POST", ["simulators"]:
-                return worker.start(body["id"], int(body["gpu"]), body.get("gpu_memory_mib"), body["launch"])
+                return worker.start(
+                    body["id"], int(body["gpu"]), body.get("gpu_memory_mib"), body["launch"], body.get("cpu_memory_mib")
+                )
             case "GET", ["simulators", simulator_id]:
                 return worker.view(simulator_id)
             case "DELETE", ["simulators", simulator_id]:
@@ -76,12 +80,14 @@ def worker_api(worker: Worker) -> Api:
 
 
 def registration(worker: Worker, url: str) -> dict:
-    """Build a worker registration with GPU capacities, reservations, and usage metrics."""
+    """Build a worker registration with GPU capacities, CPU memory, reservations, and usage metrics."""
     return {
         "url": url,
         "worker_group": worker.worker_group,
         "gpus": worker.total_mib,
+        "cpu_memory_mib": worker.cpu_memory_mib,
         "held": worker.held(),
+        "held_cpu_memory_mib": worker.held_cpu_memory_mib(),
         "readings": worker.readings(),
     }
 
@@ -92,8 +98,16 @@ class RemoteWorker:
     def __init__(self, url: str, token: str | None = None) -> None:
         self.url, self.token = url, token
 
-    def start(self, simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict) -> dict:
-        body = {"id": simulator_id, "gpu": gpu, "gpu_memory_mib": gpu_memory_mib, "launch": launch}
+    def start(
+        self, simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict, cpu_memory_mib: int | None = None
+    ) -> dict:
+        body = {
+            "id": simulator_id,
+            "gpu": gpu,
+            "gpu_memory_mib": gpu_memory_mib,
+            "cpu_memory_mib": cpu_memory_mib,
+            "launch": launch,
+        }
         return self._call("POST", "/simulators", body)
 
     def view(self, simulator_id: str) -> dict:

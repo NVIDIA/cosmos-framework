@@ -156,7 +156,7 @@ def check_temperature(contract: TemperatureContract) -> TemperatureCheck:
     policy_temperature = contract.policy_temperature
 
     if contract.algorithm == "grpo":
-        if contract.objective not in ("legacy_pg", "clipped"):
+        if contract.objective not in ("legacy_pg", "clipped", "cispo"):
             errors.append(f"unsupported GRPO objective {contract.objective!r}")
         if rollout.temperature != policy_temperature:
             errors.append(

@@ -19,6 +19,7 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import torch
 
 from cosmos_framework.contracts.representation import SampleCameraPoses
@@ -52,29 +53,69 @@ def _block_poses_per_token(
     device: torch.device,
 ) -> torch.Tensor:
     """[N_tokens,4,4] for one modality: item by item, the sample's next ``views`` poses, each repeated over its
-    camera-major block of ``tokens / views`` tokens; every sample must spend exactly its poses."""
+    camera-major block of ``tokens / views`` tokens; every sample must spend exactly its poses.
+
+    The item walk only plans on the host: (sample, first pose, views, tokens per view) per item, ``None`` for the
+    identity of a sample without poses. The rows are then read in one gather from the concatenated poses, the
+    same values the per-item slice-and-repeat produced, rather than two ops per item of a few hundred."""
     cursor = [0] * len(poses)
-    rows: list[torch.Tensor] = []
+    plan: list[tuple[int | None, int, int, int]] = []
     for item, (shape, sample) in enumerate(zip(modality.token_shapes, sample_ids, strict=True)):
         views = views_per_item[item] if views_per_item is not None else 1
         tokens = math.prod(shape)
         sample_poses = poses[sample]
         if sample_poses is None:
-            rows.append(torch.eye(4, device=device).expand(tokens, 4, 4))  # [tokens,4,4]
+            plan.append((None, 0, 1, tokens))
             continue
         if name != "action" and cursor[sample] == len(sample_poses):
             cursor[sample] = 0
-        block = sample_poses[cursor[sample] : cursor[sample] + views]  # [views,4,4]
-        if block.shape[0] != views or tokens % views:
-            raise ValueError(f"{name} item {item}: {views} blocks for {tokens} tokens and {block.shape[0]} poses left")
-        rows.append(block.repeat_interleave(tokens // views, dim=0))
+        left = max(0, min(views, len(sample_poses) - cursor[sample]))  # rows of sample_poses[cursor : cursor + views]
+        if left != views or tokens % views:
+            raise ValueError(f"{name} item {item}: {views} blocks for {tokens} tokens and {left} poses left")
+        plan.append((sample, cursor[sample], views, tokens // views))
         cursor[sample] += views
     if any(pose is not None and spent != pose.shape[0] for spent, pose in zip(cursor, poses, strict=True)):
         raise ValueError(
             f"{name}: poses per sample {[None if p is None else p.shape[0] for p in poses]} do not match the packed "
             f"blocks {cursor}"
         )
-    return torch.cat(rows) if rows else torch.zeros(0, 4, 4, device=device)  # [N_tokens,4,4]
+    if not plan:
+        return torch.zeros(0, 4, 4, device=device)  # [0,4,4]
+    read = sorted({sample for sample, _, _, _ in plan if sample is not None})
+    parts: list[torch.Tensor] = []
+    for sample in read:
+        sample_poses = poses[sample]
+        assert sample_poses is not None
+        parts.append(sample_poses)  # list[[P_s,4,4]]
+    if any(sample is None for sample, _, _, _ in plan):
+        parts.append(torch.eye(4, device=device)[None])  # [1,4,4]
+    if not all(part.dtype == parts[0].dtype and part.device == parts[0].device for part in parts):
+        # Mixed dtypes or devices: concatenate the per-item rows themselves, as their promotion and placement require.
+        fallback_rows: list[torch.Tensor] = []
+        for sample, start, views, repeat in plan:
+            if sample is None:
+                fallback_rows.append(torch.eye(4, device=device).expand(repeat, 4, 4))
+            else:
+                sample_poses = poses[sample]
+                assert sample_poses is not None
+                fallback_rows.append(sample_poses[start : start + views].repeat_interleave(repeat, dim=0))
+        return torch.cat(fallback_rows)  # [N_tokens,4,4]
+    offsets = np.cumsum([0] + [part.shape[0] for part in parts[: len(read)]]).tolist()
+    first_row = dict(zip(read, offsets[:-1], strict=True))
+    identity_row = int(offsets[-1])
+    starts = np.asarray(
+        [identity_row if sample is None else first_row[sample] + start for sample, start, _, _ in plan], dtype=np.int64
+    )  # [N_items]
+    views_per_block = np.asarray([views for _, _, views, _ in plan], dtype=np.int64)  # [N_items]
+    tokens_per_view = np.asarray([repeat for _, _, _, repeat in plan], dtype=np.int64)  # [N_items]
+    view_rows = np.repeat(starts, views_per_block) + (
+        np.arange(int(views_per_block.sum())) - np.repeat(np.cumsum(views_per_block) - views_per_block, views_per_block)
+    )  # [N_views]
+    host = torch.from_numpy(np.repeat(view_rows, np.repeat(tokens_per_view, views_per_block)))  # [N_tokens]
+    table = torch.cat(parts)  # [P,4,4]
+    if table.device.type == "cuda":
+        host = host.pin_memory()
+    return table[host.to(table.device, non_blocking=True)]  # [N_tokens,4,4]
 
 
 def camera_pose_per_token(packed: Any, sample_poses: Sequence[SampleCameraPoses | None]) -> torch.Tensor:

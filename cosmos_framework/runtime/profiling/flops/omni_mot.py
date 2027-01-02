@@ -61,6 +61,13 @@ class OmniMoTModelDescriptor(NamedTuple):
     gen_moe_shared_expert_intermediate_scale: int  # shared-expert width relative to moe_intermediate_size
     # top-k experts activated per token on the gen tower; 0 means "same as num_experts_per_tok"
     gen_moe_top_k: int = 0
+    # K/V heads of the generation tower's attention projections; 0 means "same as num_key_value_heads"
+    gen_num_key_value_heads: int = 0
+
+    @property
+    def gen_kv_heads(self) -> int:
+        """Return the generation tower's K/V head count (the text count when unset)."""
+        return self.gen_num_key_value_heads or self.num_key_value_heads
 
 
 def get_omni_mot_model_descriptor(
@@ -80,6 +87,7 @@ def get_omni_mot_model_descriptor(
     gen_moe_shared_expert: bool = False,
     gen_moe_shared_expert_intermediate_scale: int = 1,
     gen_moe_top_k: int | None = None,
+    gen_num_key_value_heads: int | None = None,
     latent_patch_size: int = 2,
     latent_channel_size: int = 16,
     action_dim: int = 32,
@@ -108,6 +116,7 @@ def get_omni_mot_model_descriptor(
         gen_moe_shared_expert=gen_moe_shared_expert,
         gen_moe_shared_expert_intermediate_scale=gen_moe_shared_expert_intermediate_scale,
         gen_moe_top_k=num_experts_per_tok if gen_moe_top_k is None else gen_moe_top_k,
+        gen_num_key_value_heads=num_key_value_heads if gen_num_key_value_heads is None else gen_num_key_value_heads,
         latent_patch_size=latent_patch_size,
         latent_channel_size=latent_channel_size,
         action_dim=action_dim,
@@ -191,6 +200,12 @@ def _compute_per_sample_attn_flops(
                 if include_padding and attn_modes[i] == "causal":
                     s_pad = split_lens[i]
                     und_attn += 4 * n_heads * d_head * s_pad * s_pad
+                elif attn_modes[i] == "full":
+                    # A generation split with no text split before it (``skip_text_tokens``, e.g. the unconditional
+                    # CFG branch): it attends over itself only, so it must not be counted as zero attention.
+                    # Cached history outside the pack is not visible here; the caller marks such passes unsupported.
+                    s_gen_alone = split_lens[i]
+                    gen_attn += 4 * n_heads * d_head * s_gen_alone * s_gen_alone
                 i += 1
         return und_attn, gen_attn
 
@@ -216,6 +231,13 @@ def compute_omni_mot_flops_per_batch(
     include_padding: bool = False,
     use_activation_checkpointing: bool = False,
     context_parallel_size: int = 1,
+    reasoner_kv_cached: bool = False,
+    local_projection_ownership: bool = False,
+    vision_pred_tokens: int | None = None,
+    action_pred_tokens: int | None = None,
+    sound_pred_tokens: int | None = None,
+    timestep_embedding_rows: int | None = None,
+    breakdown: dict[str, Decimal] | None = None,
 ) -> Decimal:
     """Compute training FLOPs for a single batch of the OmniMoT model.
 
@@ -253,7 +275,7 @@ def compute_omni_mot_flops_per_batch(
         backwardpass_ratio: Multiplier for backward pass FLOPs relative to forward
             (default 2.0).
         split_lens: Per-split token lengths from the packed sequence.  Alternating
-            ``[und_0, gen_0, und_1, gen_1, ...]`` with matching ``attn_modes``.
+            ``[reasoner_0, generator_0, reasoner_1, generator_1, ...]`` with matching ``attn_modes``.
             When provided, per-sample attention FLOPs are computed correctly
             instead of assuming one big attention window.
         attn_modes: Attention mode for each split (``"causal"`` or ``"full"``).
@@ -271,6 +293,39 @@ def compute_omni_mot_flops_per_batch(
             so their per-device FLOPs are divided by this value. Modality
             projections and timestep embeddings outside the transformer remain
             replicated and are not divided.
+        reasoner_kv_cached: Inference only. If True, the understanding (text) K/V of
+            every sample in this pass is read from a request-local cache, so no
+            und-pathway projection, MLP, norm, self-attention or text-prediction
+            work is computed. ``text_tokens`` is still the full text length: the
+            generation tokens attend to those cached keys, and that attention
+            is still counted. Requires ``backwardpass_ratio == 0.0``.
+        local_projection_ownership: Inference only. If True, the modality input
+            and output projections (vae2llm/llm2vae, action2llm/llm2action,
+            sound2llm/llm2sound) are divided by ``context_parallel_size`` like the
+            transformer, because each CP rank projects only the token rows it owns
+            (inputs) or the prediction rows of its local hidden states (outputs).
+            Timestep embeddings stay replicated. Requires ``backwardpass_ratio == 0.0``.
+        vision_pred_tokens: Inference only. Rows that go through the vision output
+            projection (llm2vae). The network projects only the noisy prediction rows,
+            so conditioning rows are excluded. Default ``None`` means every vision
+            token, as in training.
+        action_pred_tokens: Same as ``vision_pred_tokens`` for llm2action.
+        sound_pred_tokens: Same as ``vision_pred_tokens`` for llm2sound.
+        timestep_embedding_rows: Inference only. Total rows the timestep embedder runs over, summed over the active
+            modalities, for a pack whose noisy rows carry different timesteps (the network embeds every owned noisy
+            row then). ``None`` (default) charges one row per active modality and sample, which is the training
+            count and the shared-timestep fast path (one timestep embedded, then broadcast). Under
+            ``local_projection_ownership`` each context-parallel rank embeds only the rows it owns, so the rows are
+            divided by ``context_parallel_size``. Requires ``backwardpass_ratio == 0.0``.
+        breakdown: Optional output dict. When given, it is filled with the per-device forward FLOPs split
+            by pathway (``reasoner``, ``generator_gemm``, ``generator_attention``, ``generator_norms``); the
+            four values sum to the forward-pass FLOPs. ``reasoner`` is the understanding (text) pathway:
+            projections, MLP, causal self-attention, norms and the text head; it is 0 when the text K/V is
+            cached. ``generator_gemm`` is the generation pathway projections, MLP or experts, and modality
+            projections and timestep MLP. ``generator_attention`` is the generation tokens' attention (QK^T,
+            attention x V, softmax) over text plus generation keys, so attention to cached reasoner K/V is
+            charged here, not to the reasoner. ``generator_norms`` is the generation pathway norms.
+            Requires ``backwardpass_ratio == 0.0``.
 
     Returns:
         Per-device training FLOPs (forward + backward) as a Decimal.
@@ -279,6 +334,7 @@ def compute_omni_mot_flops_per_batch(
     D = cfg.hidden_size
     n_heads = cfg.num_attention_heads
     n_kv_heads = cfg.num_key_value_heads
+    n_gen_kv_heads = cfg.gen_kv_heads
     d_head = cfg.head_dim
     n_layers = cfg.num_hidden_layers
 
@@ -298,6 +354,16 @@ def compute_omni_mot_flops_per_batch(
         S_pad = _extract_padding_tokens(split_lens, attn_modes)
         S_und = S_und + S_pad
 
+    # ``S_und`` is the und key/value length that generation tokens attend to;
+    # ``S_und_c`` is the und length actually computed in this pass.
+    if reasoner_kv_cached and bp_ratio != 0:
+        raise ValueError("reasoner_kv_cached is an inference-only option and requires backwardpass_ratio=0.0")
+    S_und_c = 0 if reasoner_kv_cached else S_und
+    if local_projection_ownership and bp_ratio != 0:
+        raise ValueError("local_projection_ownership is an inference-only option and requires backwardpass_ratio=0.0")
+    if any(n is not None for n in (vision_pred_tokens, action_pred_tokens, sound_pred_tokens)) and bp_ratio != 0:
+        raise ValueError("*_pred_tokens are inference-only options and require backwardpass_ratio=0.0")
+
     # ===================================================================
     # 1. Embedding / Projection Layers (outside transformer blocks)
     # ===================================================================
@@ -308,19 +374,29 @@ def compute_omni_mot_flops_per_batch(
         embedding_flops += B * compute_linear_flops(patch_latent_dim, D, L_vision, has_bias=False)
 
     if vision_gen and L_vision > 0:
-        embedding_flops += B * compute_linear_flops(D, patch_latent_dim, L_vision, has_bias=False)
+        embedding_flops += B * compute_linear_flops(
+            D, patch_latent_dim, L_vision if vision_pred_tokens is None else vision_pred_tokens, has_bias=False
+        )
 
     if action_gen and action_tokens > 0:
         embedding_flops += B * compute_linear_flops(cfg.action_dim, D, action_tokens, has_bias=False)
 
     if action_gen and action_tokens > 0:
-        embedding_flops += B * compute_linear_flops(D, cfg.action_dim, action_tokens, has_bias=False)
+        embedding_flops += B * compute_linear_flops(
+            D, cfg.action_dim, action_tokens if action_pred_tokens is None else action_pred_tokens, has_bias=False
+        )
 
     if sound_gen and sound_tokens > 0 and cfg.sound_dim is not None:
         embedding_flops += B * compute_linear_flops(cfg.sound_dim, D, sound_tokens, has_bias=False)
 
     if sound_gen and sound_tokens > 0 and cfg.sound_dim is not None:
-        embedding_flops += B * compute_linear_flops(D, cfg.sound_dim, sound_tokens, has_bias=False)
+        embedding_flops += B * compute_linear_flops(
+            D, cfg.sound_dim, sound_tokens if sound_pred_tokens is None else sound_pred_tokens, has_bias=False
+        )
+
+    projection_flops = embedding_flops
+    if local_projection_ownership:
+        embedding_flops -= projection_flops * (1 - Decimal(1) / context_parallel_size)
 
     # TimestepEmbedder MLP: Linear(freq_dim, D) -> SiLU -> Linear(D, D)
     freq_dim = cfg.frequency_embedding_size
@@ -334,10 +410,22 @@ def compute_omni_mot_flops_per_batch(
         n_timestep_calls += 1
     if sound_gen and sound_tokens > 0:
         n_timestep_calls += 1
-    embedding_flops += n_timestep_calls * B * timestep_mlp_flops_per_call
+    if timestep_embedding_rows is None:
+        timestep_rows = n_timestep_calls * B
+    else:
+        if backwardpass_ratio != 0.0:
+            raise ValueError("timestep_embedding_rows is inference-only and requires backwardpass_ratio == 0.0")
+        timestep_rows = Decimal(timestep_embedding_rows)
+        if local_projection_ownership:
+            timestep_rows /= context_parallel_size
+    embedding_flops += timestep_rows * timestep_mlp_flops_per_call
 
+    lm_head_flops = Decimal(0)
     if cfg.predict_text_tokens:
-        embedding_flops += B * compute_linear_flops(D, cfg.vocab_size, text_tokens, has_bias=False)
+        lm_head_flops = B * compute_linear_flops(
+            D, cfg.vocab_size, 0 if reasoner_kv_cached else text_tokens, has_bias=False
+        )
+        embedding_flops += lm_head_flops
 
     log.debug(f"embedding_flops: {embedding_flops}")
 
@@ -356,6 +444,10 @@ def compute_omni_mot_flops_per_batch(
         attn_modes,
         include_padding=include_padding,
     )
+    if reasoner_kv_cached:
+        # Cached text K/V: no und self-attention is computed; gen attention above
+        # still reads the cached keys.
+        und_attn_dot = Decimal(0)
 
     # Softmax FLOPs: ~5 ops per element of the S_q x S_k attention matrix
     # (subtract max, exp, sum, divide, plus the mask/scale).
@@ -368,11 +460,18 @@ def compute_omni_mot_flops_per_batch(
     # ===================================================================
     # 2. Transformer Blocks
     # ===================================================================
+    if breakdown is not None and bp_ratio != 0:
+        raise ValueError("breakdown is an inference-only option and requires backwardpass_ratio=0.0")
+    breakdown_reasoner = Decimal(0)
+    breakdown_generator_gemm = Decimal(0)
+    breakdown_generator_attention = Decimal(0)
+    breakdown_generator_norms = Decimal(0)
     total_block_flops = Decimal(0)
     total_attn_dot_fwd = Decimal(0)
     total_softmax_fwd = Decimal(0)
     q_dim = n_heads * d_head
     kv_dim = n_kv_heads * d_head
+    gen_kv_dim = n_gen_kv_heads * d_head
 
     # The gen tower may route to fewer experts than the pretrained und tower.
     und_top_k = cfg.num_experts_per_tok
@@ -388,32 +487,32 @@ def compute_omni_mot_flops_per_batch(
 
         # 2a. Attention (PackedAttentionMoT)
         attn_und_proj = B * (
-            compute_linear_flops(D, q_dim, S_und, has_bias=False)
-            + compute_linear_flops(D, kv_dim, S_und, has_bias=False)
-            + compute_linear_flops(D, kv_dim, S_und, has_bias=False)
+            compute_linear_flops(D, q_dim, S_und_c, has_bias=False)
+            + compute_linear_flops(D, kv_dim, S_und_c, has_bias=False)
+            + compute_linear_flops(D, kv_dim, S_und_c, has_bias=False)
         )
         attn_gen_proj = B * (
             compute_linear_flops(D, q_dim, S_gen, has_bias=False)
-            + compute_linear_flops(D, kv_dim, S_gen, has_bias=False)
-            + compute_linear_flops(D, kv_dim, S_gen, has_bias=False)
+            + compute_linear_flops(D, gen_kv_dim, S_gen, has_bias=False)
+            + compute_linear_flops(D, gen_kv_dim, S_gen, has_bias=False)
         )
         attn_dot = und_attn_dot + gen_attn_dot
-        attn_o_proj = B * (
-            compute_linear_flops(q_dim, D, S_und, has_bias=False)
-            + compute_linear_flops(q_dim, D, S_gen, has_bias=False)
+        attn_und_o_proj = B * compute_linear_flops(q_dim, D, S_und_c, has_bias=False)
+        attn_gen_o_proj = B * compute_linear_flops(q_dim, D, S_gen, has_bias=False)
+        attn_o_proj = attn_und_o_proj + attn_gen_o_proj
+        attn_und_qk_norm = B * (
+            compute_layernorm_flops(S_und_c * n_heads, d_head) + compute_layernorm_flops(S_und_c * n_kv_heads, d_head)
         )
-        attn_qk_norm = B * (
-            compute_layernorm_flops(S_und * n_heads, d_head)
-            + compute_layernorm_flops(S_und * n_kv_heads, d_head)
-            + compute_layernorm_flops(S_gen * n_heads, d_head)
-            + compute_layernorm_flops(S_gen * n_kv_heads, d_head)
+        attn_gen_qk_norm = B * (
+            compute_layernorm_flops(S_gen * n_heads, d_head) + compute_layernorm_flops(S_gen * n_gen_kv_heads, d_head)
         )
+        attn_qk_norm = attn_und_qk_norm + attn_gen_qk_norm
         layer_attn_flops = attn_und_proj + attn_gen_proj + attn_qk_norm + attn_dot + attn_o_proj
 
         # 2b. MLP (separate for und and gen pathways)
         if is_moe_layer:
             mlp_und_flops = Decimal(
-                B * compute_moe_flops(S_und, D, cfg.moe_intermediate_size, cfg.num_experts, und_top_k)
+                B * compute_moe_flops(S_und_c, D, cfg.moe_intermediate_size, cfg.num_experts, und_top_k)
             )
             mlp_gen_flops = Decimal(
                 B * compute_moe_flops(S_gen, D, cfg.moe_intermediate_size, cfg.num_experts, gen_top_k)
@@ -423,12 +522,14 @@ def compute_omni_mot_flops_per_batch(
                 # Count matmuls only (gate+up+down), omitting elementwise activation/adds.
                 mlp_gen_flops += Decimal(6 * B * S_gen * D * shared_int)
         else:
-            mlp_und_flops = Decimal(B * compute_mlp_flops(S_und, D, cfg.intermediate_size))
+            mlp_und_flops = Decimal(B * compute_mlp_flops(S_und_c, D, cfg.intermediate_size))
             mlp_gen_flops = Decimal(B * compute_mlp_flops(S_gen, D, cfg.intermediate_size))
         layer_mlp_flops = mlp_und_flops + mlp_gen_flops
 
         # 2c. RMSNorm (4 layer norms per decoder layer, dimension D)
-        layer_norm_flops = 2 * B * (compute_layernorm_flops(S_und, D) + compute_layernorm_flops(S_gen, D))
+        und_layer_norm_flops = 2 * B * compute_layernorm_flops(S_und_c, D)
+        gen_layer_norm_flops = 2 * B * compute_layernorm_flops(S_gen, D)
+        layer_norm_flops = und_layer_norm_flops + gen_layer_norm_flops
 
         # 2d. Attention softmax
         layer_softmax_flops = und_softmax + gen_softmax
@@ -437,6 +538,18 @@ def compute_omni_mot_flops_per_batch(
         total_block_flops += layer_flops
         total_attn_dot_fwd += attn_dot
         total_softmax_fwd += layer_softmax_flops
+        breakdown_reasoner += (
+            attn_und_proj
+            + attn_und_o_proj
+            + attn_und_qk_norm
+            + und_attn_dot
+            + und_softmax
+            + mlp_und_flops
+            + und_layer_norm_flops
+        )
+        breakdown_generator_gemm += attn_gen_proj + attn_gen_o_proj + mlp_gen_flops
+        breakdown_generator_attention += gen_attn_dot + gen_softmax
+        breakdown_generator_norms += attn_gen_qk_norm + gen_layer_norm_flops
 
         if layer_idx == 0:
             log.debug(f"Layer 0 breakdown (MoE={is_moe_layer}):")
@@ -454,7 +567,9 @@ def compute_omni_mot_flops_per_batch(
     # ===================================================================
     # 3. Final norms (applied to und and gen separately after all layers)
     # ===================================================================
-    final_norm_flops = Decimal(B * (compute_layernorm_flops(S_und, D) + compute_layernorm_flops(S_gen, D)))
+    und_final_norm_flops = Decimal(B * compute_layernorm_flops(S_und_c, D))
+    gen_final_norm_flops = Decimal(B * compute_layernorm_flops(S_gen, D))
+    final_norm_flops = und_final_norm_flops + gen_final_norm_flops
 
     log.debug(f"final_norm_flops: {final_norm_flops}")
 
@@ -467,6 +582,15 @@ def compute_omni_mot_flops_per_batch(
     per_device_block_flops = total_block_flops / context_parallel_size
     per_device_final_norm_flops = final_norm_flops / context_parallel_size
     fp = embedding_flops + per_device_block_flops + per_device_final_norm_flops
+    if breakdown is not None:
+        breakdown["reasoner"] = (
+            breakdown_reasoner / context_parallel_size + und_final_norm_flops / context_parallel_size + lm_head_flops
+        )
+        breakdown["generator_gemm"] = breakdown_generator_gemm / context_parallel_size + (
+            embedding_flops - lm_head_flops
+        )
+        breakdown["generator_attention"] = breakdown_generator_attention / context_parallel_size
+        breakdown["generator_norms"] = (breakdown_generator_norms + gen_final_norm_flops) / context_parallel_size
 
     log.debug(f"Forward pass FLOPs: {fp}")
     log.debug(f"  embedding_flops:    {embedding_flops} ({_pct(embedding_flops, fp)}%)")
@@ -493,8 +617,8 @@ def compute_omni_mot_flops_per_batch(
             )
             gen_proj_mlp_flops += B * (
                 compute_linear_flops(D, q_dim, S_gen, has_bias=False)
-                + compute_linear_flops(D, kv_dim, S_gen, has_bias=False)
-                + compute_linear_flops(D, kv_dim, S_gen, has_bias=False)
+                + compute_linear_flops(D, gen_kv_dim, S_gen, has_bias=False)
+                + compute_linear_flops(D, gen_kv_dim, S_gen, has_bias=False)
                 + compute_linear_flops(q_dim, D, S_gen, has_bias=False)
             )
             if is_moe_layer:
@@ -509,7 +633,8 @@ def compute_omni_mot_flops_per_batch(
 
             gen_norm_flops += 2 * B * compute_layernorm_flops(S_gen, D)
             gen_norm_flops += B * (
-                compute_layernorm_flops(S_gen * n_heads, d_head) + compute_layernorm_flops(S_gen * n_kv_heads, d_head)
+                compute_layernorm_flops(S_gen * n_heads, d_head)
+                + compute_layernorm_flops(S_gen * n_gen_kv_heads, d_head)
             )
 
         gen_norm_flops += B * compute_layernorm_flops(S_gen, D)

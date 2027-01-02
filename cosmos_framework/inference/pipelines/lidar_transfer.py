@@ -198,6 +198,9 @@ def generate_lidar_sample(sample: OmniSampleArgs, executor: Any, *, seed: int) -
             seed=[seed + index],
             n_sample=1,
             has_negative_prompt=negative is not None,
+            # Ranks that share forward collectives agree on the calls left before any forward, so clips with
+            # different chunk counts fail together instead of one rank sampling alone.
+            sampling_calls_remaining=geometry.num_chunks - index,
             velocity_postprocess_builder=build_control_cfg_postprocess(
                 control_guidance=sample.control_guidance,
                 control_guidance_interval=(

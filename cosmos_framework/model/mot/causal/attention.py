@@ -29,6 +29,7 @@ from cosmos_framework.model.mot.attention.mot_attention import SplitInfo
 from cosmos_framework.model.mot.attention.mot_attention import (
     dispatch_attention as vfm_dispatch_attention,
 )
+from cosmos_framework.model.mot.attention.multiview_attention import values_for_generation
 from cosmos_framework.model.mot.causal.cudnn_replay import (
     ReplayCudnnPlan,
     ReplayFlexPlan,
@@ -348,6 +349,8 @@ def three_way_attention_no_memory_ac_safe(
             return_lse=True,
         )  # full_sa: [1,N_gen,H,D], full_sa_lse: [1,N_gen,H]
 
+    # Match the standard three-way path. Only generation reads the adapted text values.
+    causal_v, _ = get_causal_seq(values_for_generation(packed_value_states))
     full_ca, full_ca_lse = attention(
         full_q.unsqueeze(0),  # [1,N_gen,H,D]
         causal_k_normalized.unsqueeze(0),  # [1,N_und,H_kv,D]  normed und K for gen→und CA
@@ -2163,7 +2166,9 @@ def dispatch_attention_with_memory(
             packed_key_states = apply_av_cape(packed_key_states, payload)
             if packed_key_states_normalized is not None:
                 packed_key_states_normalized = apply_av_cape(packed_key_states_normalized, payload)
-            if memory_k is not None:
+            # JointChunkMemory stores already rotated keys. The two-pass TF cache
+            # keeps pre-CaPE K and selects the transforms below on each read.
+            if memory_k is not None and not isinstance(memory_value, JointARMemoryValue):
                 history = attention_mask.clean_key_cape_payload
                 if history is None or memory_k.shape[:2] != (1, history.shape[0]):
                     raise ValueError("CaPE requires the physical poses of all selected TF history keys.")

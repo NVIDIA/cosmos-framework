@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import os
 import sys
 import time
@@ -23,7 +24,12 @@ from cosmos_framework.posttrain.config.build import (
     resolve_policy_context_parallel,
     resolve_policy_parallelism,
 )
-from cosmos_framework.posttrain.config.rl import GRPO_ALGORITHMS, GRPOConfig, resolve_grpo_train_order
+from cosmos_framework.posttrain.config.rl import (
+    GRPO_ALGORITHMS,
+    GRPO_RATIO_SURROGATES,
+    GRPOConfig,
+    resolve_grpo_train_order,
+)
 from cosmos_framework.posttrain.control.buffer import MetadataGate
 from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
 from cosmos_framework.posttrain.control.lifecycle import (
@@ -81,6 +87,8 @@ _MODEL_BEARING = ("rollout", "policy")  # FSDP/TP-shard across the mesh; every o
 
 def _require_grpo_entry(config: Any) -> None:
     algorithm = getattr(config, "algorithm", "grpo")
+    if algorithm == "cispo" and config.rl.grpo_surrogate != "cispo":
+        raise ValueError("algorithm='cispo' requires rl.grpo_surrogate='cispo'")
     if algorithm not in GRPO_ALGORITHMS:
         raise ValueError(f"the GRPO entry requires one of {GRPO_ALGORITHMS}, got {algorithm!r}; use its own entrypoint")
 
@@ -170,6 +178,25 @@ def _require_disaggregated_overlap(rl: Any, gpu_placement: str, *, served: bool 
         )
 
 
+def _synchronous_ray_grpo(config: Any, rl: Any) -> bool:
+    """CISPO changes the token objective but shares synchronous GRPO's rollout and data placement."""
+    return (
+        getattr(getattr(config, "grid", None), "backend", "local") == "ray"
+        and not int(getattr(rl, "max_weight_staleness", 0))
+        and getattr(config, "algorithm", "grpo") in ("grpo", "cispo")
+    )
+
+
+def _validate_driver_planned(config: Any, rl: Any) -> None:
+    if not _synchronous_ray_grpo(config, rl):
+        raise ValueError("rl.data_pool.data_plane='driver_planned' requires synchronous Ray GRPO")
+    if int(getattr(rl, "effective_min_informative_groups", 0)) > 0:
+        raise ValueError(
+            "rl.data_pool.data_plane='driver_planned' does not support dynamic sampling "
+            "(min_informative_groups / min_informative_groups_frac) yet; use 'bulk_store' or 'ray_nixl_pool'"
+        )
+
+
 def _spread_chunk_size(config: Any, rl: Any, rollout_config: Any) -> int | None:
     """Return the rollout chunk size the run spreads samples with, or ``0`` for grouped generation.
 
@@ -184,13 +211,7 @@ def _spread_chunk_size(config: Any, rl: Any, rollout_config: Any) -> int | None:
     size = getattr(rollout_config, "chunk_size", None)
     if size == 0:
         return 0
-    if (
-        config.grid.backend == "ray"
-        and not int(getattr(rl, "max_weight_staleness", 0))
-        and getattr(config, "algorithm", "grpo") == "grpo"
-    ):
-        return size
-    return 0
+    return size if _synchronous_ray_grpo(config, rl) else 0
 
 
 def _validate_online_backend(config: Any, rl: Any, algorithm_hooks: OnlineAlgorithmHooks | None = None) -> None:
@@ -201,6 +222,7 @@ def _validate_online_backend(config: Any, rl: Any, algorithm_hooks: OnlineAlgori
         refuse_rounding_or_unavailable_optimizer,
         select_policy_backend,
         validate_online_policy_backend,
+        validate_text_grpo_objective,
     )
     from cosmos_framework.posttrain.config.model import DataPackerConfig
     from cosmos_framework.posttrain.config.rl import RolloutConfig
@@ -208,16 +230,7 @@ def _validate_online_backend(config: Any, rl: Any, algorithm_hooks: OnlineAlgori
     from cosmos_framework.utils.lazy_config import instantiate
 
     if getattr(getattr(rl, "data_pool", None), "data_plane", "bulk_store") == "driver_planned":
-        if (
-            getattr(getattr(config, "grid", None), "backend", "local") != "ray"
-            or getattr(config, "algorithm", "grpo") != "grpo"
-        ):
-            raise ValueError("rl.data_pool.data_plane='driver_planned' requires synchronous Ray GRPO")
-        if int(getattr(rl, "effective_min_informative_groups", 0)) > 0:
-            raise ValueError(
-                "rl.data_pool.data_plane='driver_planned' does not support dynamic sampling "
-                "(min_informative_groups / min_informative_groups_frac) yet; use 'bulk_store' or 'ray_nixl_pool'"
-            )
+        _validate_driver_planned(config, rl)
 
     configure_sequence_packing(config, rl)
     # On the controller, so `--validate` refuses and no GPU is held for a run whose updates would round away.
@@ -233,9 +246,11 @@ def _validate_online_backend(config: Any, rl: Any, algorithm_hooks: OnlineAlgori
         raise ValueError("rollout.chunk_size requires synchronous native Ray GRPO")
     cp = resolve_policy_context_parallel(config)
     if (cp > 1 or getattr(rl, "train_order", None) == "token_pack") and (
-        algorithm_hooks is not None or getattr(config, "algorithm", "grpo") != "grpo" or rl.grpo_surrogate != "clipped"
+        algorithm_hooks is not None
+        or getattr(config, "algorithm", "grpo") not in ("grpo", "cispo")
+        or rl.grpo_surrogate not in GRPO_RATIO_SURROGATES
     ):
-        raise ValueError("context parallelism and token-budget packing require the clipped GRPO objective")
+        raise ValueError("context parallelism and token-budget packing require the clipped GRPO objective or CISPO")
     if cp > 1:
         if cp not in (2, 4, 8, 16):
             raise ValueError("native Qwen3-VL supports CP degrees 1, 2, 4, 8 and 16")
@@ -245,7 +260,9 @@ def _validate_online_backend(config: Any, rl: Any, algorithm_hooks: OnlineAlgori
             raise ValueError("text GRPO CP requires native Qwen3-VL with attn_impl='cosmos'")
     data_packer_config = instantiate(getattr(config, "data_packer", DataPackerConfig()))
     validate_data_packer_factories(data_packer_config)
-    if algorithm_hooks is not None and algorithm_hooks.validate_run_config is not None:
+    if algorithm_hooks is None:
+        validate_text_grpo_objective(rl)
+    elif algorithm_hooks.validate_run_config is not None:
         algorithm_hooks.validate_run_config(config, rl)
     validator = validate_online_policy_backend if algorithm_hooks is None else algorithm_hooks.validate_backend
     validator(
@@ -257,9 +274,9 @@ def _validate_online_backend(config: Any, rl: Any, algorithm_hooks: OnlineAlgori
     )
     surrogate = str(rl.grpo_surrogate)
     requires_collated_forward = bool(getattr(native_spec, "requires_collated_policy_forward", False))
-    if requires_collated_forward and surrogate != "clipped":
+    if requires_collated_forward and surrogate not in GRPO_RATIO_SURROGATES:
         raise ValueError(
-            f"this native policy requires rl.grpo_surrogate='clipped', got {surrogate!r}; its build spec "
+            f"this native policy requires rl.grpo_surrogate='clipped' or 'cispo', got {surrogate!r}; its build spec "
             "declares requires_collated_policy_forward=True"
         )
 
@@ -601,6 +618,7 @@ def build_trainer(
     *,
     build_objective_fn: Callable[[Any, Any, Any], Any],
     defer_window_metrics: bool = False,
+    recorded: bool = False,
 ) -> Any:
     """Assemble the FSDP online learner with an entry-owned objective builder.
 
@@ -613,6 +631,7 @@ def build_trainer(
         rl: Resolved algorithm config.
         build_objective_fn: Objective builder selected by the calling entry.
         defer_window_metrics: The caller consumes all microstep reports together after an optimizer update.
+        recorded: The entry owns recorded agent trajectories and their packing contract.
 
     Returns:
         The configured online learner.
@@ -650,7 +669,7 @@ def build_trainer(
     from cosmos_framework.utils.lazy_config import instantiate
 
     # Workers reload the recipe, so apply the same packing choice as controller preflight.
-    configure_sequence_packing(config, rl)
+    configure_sequence_packing(config, rl, recorded=recorded)
     validate_selective_determinism(config, rl)
     checkpoint_lifecycle = CheckpointLifecycle.from_config(config, rl)
     build_profile = ProfileRecord("grpo_build_trainer", progress=True)
@@ -713,6 +732,19 @@ def build_trainer(
         )
         build_profile.checkpoint("resume_preflight")
     selective = getattr(rl, "selective_determinism", False)
+    if selective:
+        from cosmos_framework.posttrain.utils.dist import rank_identical
+
+        def compiler_signature() -> tuple[str, str, tuple[tuple[str, object], ...]]:
+            from cosmos_framework.trainer.optimization.aux_optimizer_utils import (
+                deterministic_compile_signature,
+            )
+
+            return deterministic_compile_signature()
+
+        # Include local import failures in the same vote as unsupported options.
+        signature = run_rank_converged(compiler_signature, "optimizer compiler setup")
+        rank_identical(signature, "optimizer compiler versions and options")
     if backend == "hf":
         model_config = instantiate(config.model_hf)
         # Trainer, rollout, and reward tokenization share one effective model identity.
@@ -753,7 +785,11 @@ def build_trainer(
     build_profile.checkpoint("model")
     # The worker's check, on the parameters it built: a worker may start from a configuration no controller validated.
     refuse_rounding_or_unavailable_optimizer_for_parameters(model, rl.optimizer, "policy")
-    opt = build_optimizer(model, rl.optimizer, deterministic_reductions=selective)
+    opt = build_optimizer(
+        model,
+        rl.optimizer,
+        deterministic_reductions=selective,
+    )
     build_profile.checkpoint("optimizer")
     # The learner constructs its policy packer eagerly because every online objective is assembled
     # through this shared seam, including objectives that consume rollout-recorded token ids.
@@ -831,7 +867,7 @@ def build_trainer(
             {"defer_window_metrics": True}
             if defer_window_metrics
             and rl.trainer_backend == "framework"
-            and rl.grpo_surrogate == "clipped"
+            and rl.grpo_surrogate in GRPO_RATIO_SURROGATES
             and rl.n_micro > 1
             else {}
         ),
@@ -856,6 +892,8 @@ def build_trainer(
         auxiliary_models=auxiliary_models,
         continuation_identity=continuation,
         continuation_ignored=continuation_ignored,
+        **({"fsdp_local_foreach_clip": True} if getattr(rl, "fsdp_local_foreach_clip", False) else {}),
+        **({"policy_rpc_gc": True} if getattr(rl, "policy_rpc_gc", False) else {}),
         **(
             {"train_phase_timing": True, "shard_degree": resolve_policy_parallelism(config, world_size_or_1())[1]}
             if getattr(rl, "train_phase_timing", False)
@@ -881,6 +919,7 @@ def make_setup(
     build_objective_fn: Callable[[Any, Any, Any], Any],
     algorithm_hooks: OnlineAlgorithmHooks | None = None,
     service_path: str | None = None,
+    single_turn_r3: dict[str, bool] | None = None,
 ) -> Any:
     """Build GRPO sampling roles for the selected runtime."""
 
@@ -916,6 +955,7 @@ def make_setup(
         build_objective_fn=build_objective_fn,
         algorithm_hooks=algorithm_hooks,
         build_generation=generation,
+        single_turn_r3=single_turn_r3,
     )
 
 
@@ -927,6 +967,7 @@ def _make_online_setup(
     build_objective_fn: Callable[[Any, Any, Any], Any],
     algorithm_hooks: OnlineAlgorithmHooks | None = None,
     build_generation: Callable[[Any, Any], dict[str, Any]],
+    single_turn_r3: dict[str, bool] | None = None,
 ) -> Any:
     """Build only the roles assigned to one local process or Ray actor.
 
@@ -1006,6 +1047,8 @@ def _make_online_setup(
             out["policy"] = build_trainer(
                 config, rl, build_objective_fn=build_objective_fn, defer_window_metrics=defer_window_metrics
             )
+            if single_turn_r3 is not None:
+                out["policy"].single_turn_r3 = single_turn_r3
             setup_profile.checkpoint("policy")
         setup_profile.emit(roles="+".join(out))
         info0(f"setup done: roles={list(out)}")
@@ -1101,17 +1144,7 @@ def _online_loop(
     rl = instantiate(config.rl)
     data_plane = getattr(getattr(rl, "data_pool", None), "data_plane", "bulk_store")
     if data_plane == "driver_planned":
-        if (
-            getattr(getattr(config, "grid", None), "backend", "local") != "ray"
-            or int(getattr(rl, "max_weight_staleness", 0)) != 0
-            or getattr(config, "algorithm", "grpo") != "grpo"
-        ):
-            raise ValueError("rl.data_pool.data_plane='driver_planned' requires synchronous Ray GRPO")
-        if int(getattr(rl, "effective_min_informative_groups", 0)) > 0:
-            raise ValueError(
-                "rl.data_pool.data_plane='driver_planned' does not support dynamic sampling "
-                "(min_informative_groups / min_informative_groups_frac) yet; use 'bulk_store' or 'ray_nixl_pool'"
-            )
+        _validate_driver_planned(config, rl)
     from cosmos_framework.posttrain.config.rl import RolloutConfig
     from cosmos_framework.posttrain.workers.plan import (
         gather_samples,
@@ -1262,6 +1295,9 @@ def _online_loop(
     offload_cycle = configured_offload_cycle(config, rl)
     staleness = int(getattr(rl, "max_weight_staleness", 0))
     packing_budget = int(rl.train_token_budget) if getattr(rl, "train_order", None) == "token_pack" else 0
+    packing_options = (
+        {"token_pack_strategy": rl.token_pack_strategy} if getattr(rl, "token_pack_strategy", None) else {}
+    )
     spread_chunk_size = _spread_chunk_size(config, rl, rollout_config)
     _require_disaggregated_overlap(rl, str(getattr(config.grid, "gpu_placement", "colocated")), served=served)
     if not offload_cycle and str(getattr(config.grid, "gpu_placement", "colocated")) == "colocated":
@@ -1456,6 +1492,8 @@ def _online_loop(
             data_replicas=data_replicas,
             max_weight_staleness=staleness,
             max_inflight_groups=getattr(rl, "max_inflight_groups", None),
+            async_queue=getattr(rl, "async_queue", None),
+            mask_truncated_completions=bool(getattr(rl, "mask_truncated_completions", False)),
             settings=settings,
             save_every=int(rl.save_every or 0),
             drain_for_uncheckpointable_save=(
@@ -1770,7 +1808,7 @@ def _online_loop(
                     #    into `[mini][micro]` `PerCell` assignments (`(0, k) -> list[ObjectRef]`).
                     if packing_budget:
                         mini_plans = plan_token_train_batches(
-                            samples, policy, n_mini=rl.n_mini, train_token_budget=packing_budget
+                            samples, policy, n_mini=rl.n_mini, train_token_budget=packing_budget, **packing_options
                         )
                         micro_counts = tuple(len(steps) for steps in mini_plans)
                         resolve_all(policy.set_accumulation_window(max(micro_counts)))
@@ -1787,12 +1825,13 @@ def _online_loop(
                         )
                         mini_plans = [flat_plans[m * rl.n_micro : (m + 1) * rl.n_micro] for m in range(rl.n_mini)]
                 elif packing_budget:
-                    micro_counts = policy.plan_token_batches(batch, rl.n_mini, packing_budget)
+                    micro_counts = policy.plan_token_batches(batch, rl.n_mini, packing_budget, **packing_options)
                     dispatch = {
                         "n_mini": rl.n_mini,
                         "n_micro": rl.n_micro,
                         "train_token_budget": packing_budget,
                         "packing_micro_counts": micro_counts,
+                        **packing_options,
                     }
                     # The cache bounds the complete ahead pass before individual mini windows resize.
                     resolve_all(policy.set_accumulation_window(max(micro_counts)))
@@ -2070,6 +2109,10 @@ def _online_loop(
                     metrics["train/grpo_rollout_weight_lag"] = 0
                 # How long lookahead prompt groups streamed behind the ahead pass and training.
                 metrics["timer/experience_overlap_s"] = overlap_s
+                if fifo is not None:
+                    for key, value in fifo.last_staleness_metrics().items():
+                        if value is not None:
+                            metrics[f"train/grpo_async_{key}"] = value
             if dynamic_sampling:
                 metrics["train/grpo_dynamic_sampling_extra_rollouts"] = extra_rollouts
                 metrics["train/grpo_dynamic_sampling_refill_dispatches"] = refill_dispatches
@@ -2233,10 +2276,13 @@ def _run_online(
     if not served and algorithm not in {"language_nft", "grpo"}:
         raise ValueError(f"unsupported online training entry {algorithm!r}")
     _validate_online_backend(config, rl, algorithm_hooks)
+    record_routing = snapshot_supported = False
     if served:
+        from cosmos_framework.posttrain.config.build import rollout_records_routing
         from cosmos_framework.posttrain.config.grpo_serving import validate_served_grpo
 
-        validate_served_grpo(config, instantiate(config.rollout), rl, out_dir=out_dir)
+        snapshot_supported = validate_served_grpo(config, instantiate(config.rollout), rl, out_dir=out_dir)
+        record_routing = rollout_records_routing(rl)
     grid = getattr(config, "grid", None)
     backend_value = getattr(grid, "backend", "local")
     gpu_placement_value = getattr(grid, "gpu_placement", "colocated")
@@ -2333,7 +2379,7 @@ def _run_online(
 
     attempt = pin_run_attempt(config, opts_eff, out_dir)
     out_dir, opts_eff = attempt.out_dir, list(attempt.opts)
-    resume_data = resume_provenance = None
+    resume_data = resume_provenance = resume_trainer = None
     if served and attempt.resume_checkpoint is not None:
         from cosmos_framework.posttrain.config.grpo_serving import require_pending_single_turn_mode
 
@@ -2342,8 +2388,15 @@ def _run_online(
             config, rl, run_out_dir=out_dir, resume_checkpoint=attempt.resume_checkpoint
         ).manager
         resume_path = attempt.resume_checkpoint
-        resume_data, resume_provenance = resume_manager.load_checkpoint(
-            resume_path, lambda: resume_manager.load_component(resume_path, "data")
+
+        # Read both components under the same stable checkpoint generation.
+        def load_serving_state() -> tuple[dict | None, dict | None]:
+            data = resume_manager.load_component(resume_path, "data")
+            trainer = (resume_manager.load_component(resume_path, "trainer") or {}) if record_routing else None
+            return data, trainer
+
+        (resume_data, resume_trainer), resume_provenance = resume_manager.load_checkpoint(
+            resume_path, load_serving_state
         )
         resume_data = resume_data or {}
         require_pending_single_turn_mode(
@@ -2364,12 +2417,9 @@ def _run_online(
     service = None
     connection = None
     async_collection = served and bool(rl.max_weight_staleness)
+    single_turn_r3 = None
     if served:
-        from cosmos_framework.posttrain.config.build import (
-            rollout_records_routing,
-            rollout_topk_logprobs,
-            select_policy_backend,
-        )
+        from cosmos_framework.posttrain.config.build import rollout_topk_logprobs, select_policy_backend
         from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
 
         service = SingleTurnService.resolve(
@@ -2379,10 +2429,13 @@ def _run_online(
             out_dir=out_dir,
             async_collection=async_collection,
             tp_shards=rl.weight_sync_tp_shards,
-            record_routed_experts=rollout_records_routing(rl),
+            record_routed_experts=record_routing,
+            resume_trainer=resume_trainer,
             sampler_top_k=rollout_topk_logprobs(rl),
             trust_remote_code=select_policy_backend(config).trust_remote_code,
         )
+        if record_routing:
+            single_turn_r3 = service.r3_checkpoint_settings(snapshot_supported=snapshot_supported)
     lifecycle = ControllerLifecycleObservers()
     wgs: dict = {}
     bound = False
@@ -2450,6 +2503,7 @@ def _run_online(
                 ["policy"],
                 build_objective_fn=build_objective_fn,
                 algorithm_hooks=algorithm_hooks,
+                **({"single_turn_r3": single_turn_r3} if single_turn_r3 is not None else {}),
             ),
             name="grpo_policy",
             env_vars=memory_saver_env() if memory_saver_enabled else None,
@@ -2504,6 +2558,12 @@ def _run_online(
             teacher_pool = teachers.attach(rl, config_path, opts_eff, wgs, device_groups)
         colocated_service = service is not None and weight_relationship == "same_gpu"
         native = colocated_service and (nodes > 1 or rl.weight_sync_tp_shards)
+        weight_sync_setup_timeout: float | None = None
+        if service is not None and service.path.is_file():
+            from cosmos_framework.posttrain.roles.rollout.serving.weights import ProxyWeightClient
+
+            service_proxy = json.loads(service.path.read_text()).get("proxy", {})
+            weight_sync_setup_timeout = ProxyWeightClient.routed_fanout_setup_timeout(service_proxy)
         bind_profile = ProfileRecord("grpo_bind")
         bind_device_groups(
             device_groups,
@@ -2517,6 +2577,7 @@ def _run_online(
             weight_sync_transport=rl.weight_sync_transport,
             weight_sync_bucket_bytes=rl.weight_sync_bucket_bytes,
             weight_sync_tp_shards=rl.weight_sync_tp_shards,
+            weight_sync_setup_timeout=weight_sync_setup_timeout,
             # A custom serving template can override the artifact, quantization or loader on the native worker.
             pack_to_native_ipc_capacity=served and not getattr(rollout_spec, "service_config", None),
             weight_sync_release_staged=service is not None and service.runtime.release_weight_staging and not native,

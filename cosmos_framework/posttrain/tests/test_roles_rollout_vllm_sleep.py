@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import shutil
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -393,6 +395,85 @@ def test_worker_draft_reload_streams_every_checkpoint_tensor_into_the_draft(tmp_
     assert sorted(received) == ["fc.weight", "norm.weight"]
     assert torch.equal(received["fc.weight"], torch.ones(2, 3))
     assert torch.equal(received["norm.weight"], torch.full((3,), 2.0))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_worker_draft_reload_reads_the_checkpoint_once_and_then_copies_from_host_memory(tmp_path, monkeypatch):
+    """A worker's first reload keeps the tensors the draft owns in host memory; a later reload opens no file."""
+    from safetensors.torch import save_file
+
+    _fake_draft_loader(monkeypatch)
+    checkpoint = tmp_path / "draft"
+    checkpoint.mkdir()
+    save_file(
+        {"fc.weight": torch.ones(2, 3), "embed_tokens.weight": torch.full((5, 3), 7.0)},
+        str(checkpoint / "model.safetensors"),
+    )
+    yielded: list[torch.Tensor] = []
+    reads = {"files": 0}
+    loader = sys.modules["vllm.model_executor.model_loader.weight_utils"]
+    read_files = loader.safetensors_weights_iterator
+
+    def counting_iterator(files, use_tqdm_on_load):
+        reads["files"] += 1
+        for name, tensor in read_files(files, use_tqdm_on_load):
+            yielded.append(tensor)
+            yield name, tensor
+
+    monkeypatch.setattr(loader, "safetensors_weights_iterator", counting_iterator)
+
+    class _Draft(torch.nn.Module):
+        """Owns ``fc``; its embedding is the target's, which a reload must not write."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = torch.nn.Linear(3, 2, bias=False)
+            self.loads: list[list[str]] = []
+            self.fail = False
+
+        def owned_weights(self, weights):
+            return ((name, tensor) for name, tensor in weights if "embed_tokens" not in name)
+
+        def load_weights(self, weights) -> None:
+            if self.fail:
+                raise RuntimeError("the load failed")
+            named = dict(self.owned_weights(weights))
+            self.loads.append(sorted(named))
+            self.fc.weight.copy_(named["fc.weight"])
+
+    draft = _Draft()
+    worker = _draft_worker(checkpoint, draft)
+    # A first reload that fails keeps nothing: the next one reads the checkpoint again.
+    draft.fail = True
+    with pytest.raises(RuntimeError, match="the load failed"):
+        weight_compat._vllm_reload_draft_weights(worker)
+    assert not hasattr(worker, weight_compat._DRAFT_HOST_COPY) and reads["files"] == 1
+    draft.fail = False
+    assert weight_compat._vllm_reload_draft_weights(worker) == 1
+    assert reads["files"] == 2 and draft.loads == [["fc.weight"]]
+    kept = getattr(worker, weight_compat._DRAFT_HOST_COPY)
+    # Host memory holds the draft's own tensor only (24 bytes here), as a copy of what the file's reader yielded.
+    assert [name for name, _ in kept] == ["fc.weight"]
+    assert sum(tensor.numel() * tensor.element_size() for _, tensor in kept) == 2 * 3 * 4
+    assert all(tensor.data_ptr() != read.data_ptr() for _, tensor in kept for read in yielded)
+
+    # The level-2 sleep discarded the device copy; the checkpoint is gone: the reload still restores the draft.
+    shutil.rmtree(checkpoint)
+    with torch.no_grad():
+        draft.fc.weight.zero_()
+    assert weight_compat._vllm_reload_draft_weights(worker) == 1
+    assert reads["files"] == 2
+    assert torch.equal(draft.fc.weight, torch.ones(2, 3)) and draft.loads == [["fc.weight"]] * 2
+    records = getattr(worker, weight_compat._DRAFT_RELOADS)
+    assert [(record["source"], record["tensors"], record["bytes"]) for record in records] == [
+        ("checkpoint", 1, 24),
+        ("host memory", 1, 24),
+    ]
+    assert all(record["seconds"] >= 0 for record in records)
+    # A worker without the copy (another worker, a restarted one) falls back to the file, which is gone here.
+    with pytest.raises(ValueError, match="holds no top-level"):
+        weight_compat._vllm_reload_draft_weights(_draft_worker(checkpoint, draft))
 
 
 @pytest.mark.L0

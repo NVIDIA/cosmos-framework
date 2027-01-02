@@ -37,6 +37,42 @@ The sharded format enables efficient distributed saving/loading by:
 1. Parallelizing I/O across processes
 2. Reducing memory usage per process
 3. Supporting both local and cloud storage backends
+
+Filtered model saves (``checkpoint.model_save_key_filter``):
+
+Adapter training over a frozen base (for example LoRA with ``["lora_", "expert_bias"]``) would otherwise
+rewrite the whole frozen base at every save. With a non-empty filter, ``DistributedCheckpointer.save()``
+writes only the model keys that contain one of the filter substrings into ``model/``; ``optim/``,
+``scheduler/``, ``trainer/`` and ``dataloader/`` are written as usual. The directory layout above is
+unchanged, and an empty filter (the default) saves and resumes the whole model exactly as before.
+
+- The filter needs a DCP ``checkpoint.load_path`` (the frozen base) and is refused at construction otherwise,
+  as it is for a checkpointer subclass that replaces ``save()`` or ``load()``. The first save refuses a filter
+  that leaves out a trainable parameter, because that parameter could not be restored.
+- ``checkpoint_complete.json`` additionally records ``model_save_key_filter``, ``base_checkpoint_path`` (the
+  concrete base iteration directory this run started from) and, when the network carries LoRA adapters,
+  ``lora_metadata`` (see ``extract_lora_metadata``), so a reader can tell what the checkpoint holds and which
+  base it belongs to.
+- Same-job resume first restores the frozen base from the recorded ``base_checkpoint_path`` the way the first
+  start did (``keys_to_skip_loading``, ``load_ema_to_reg`` and ``dcp_load_dedup`` apply), then reads the
+  filtered keys, optimizer, scheduler and trainer state from the job's own checkpoint. The recorded base is
+  used as is, so a base job that keeps training and moves its ``latest_checkpoint.txt`` does not change what
+  a restarted adapter job resumes on; a recorded base outside the configured ``load_path`` is refused.
+- On same-job resume, a checkpoint and a config that disagree about the filter are refused even with
+  ``strict_resume=False``: removing or changing the filter of a filtered checkpoint, or turning the filter on
+  over a full checkpoint.
+- A filtered checkpoint cannot be the warm-start source of a model: ``load_path`` (or a recorded base) whose
+  completion marker records a filter is refused, also with ``strict_resume=False``, because the partial load
+  would otherwise leave the base weights uninitialized without an error. Warm-start from the full base instead.
+  A checkpoint whose marker has no filter record, but whose ``model/`` holds only keys the configured filter
+  selects, resumes with a warning: its base is resolved from ``load_path`` again and is recorded by the next
+  save.
+- ``save_components()`` does not apply the filter; its callers build their own component state dicts.
+- The first-save check covers trainable parameters only. Other state that training changes is saved only if
+  the filter selects it and otherwise returns to the base value on resume: persistent buffers (for example
+  the MoE router's ``expert_bias``, or ``router_bias`` with EMA input centering) and, with the EMA module on
+  and ``load_ema_to_reg=False``, the ``net_ema.*`` copies of frozen weights, which the EMA update keeps moving
+  towards ``net.*`` when the two copies differ in the base checkpoint.
 """
 
 from __future__ import annotations
@@ -45,6 +81,7 @@ import dataclasses
 import enum
 import gc
 import hashlib
+import json
 import multiprocessing
 import os
 import pickle
@@ -55,12 +92,13 @@ import socket
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import get_context
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Tuple, Union, runtime_checkable
 
 import torch
@@ -132,6 +170,7 @@ def restore_rand_state(state_dict: dict[str, torch.Tensor], checkpoint_path: str
 
 
 from cosmos_framework.runtime.profiling.timers import timer
+from cosmos_framework.runtime.transforms.lora import extract_lora_metadata
 
 if TYPE_CHECKING:
     from cosmos_framework.callbacks.base import CallBackGroup
@@ -681,6 +720,7 @@ class ComponentSaveJob:
     iteration: int
     update_latest: bool
     pickled_keys: tuple[str, ...] = ()
+    completion_metadata: dict[str, Any] | None = None
 
 
 def _resolve_save_job(received: Any) -> tuple[Any, str, int, bool, tuple[str, ...]]:
@@ -689,7 +729,8 @@ def _resolve_save_job(received: Any) -> tuple[Any, str, int, bool, tuple[str, ..
 
     The legacy tuple keeps its contract exactly: the iteration comes from the staged ``trainer`` component, the latest
     pointer moves and the ``dataloader`` component is pickled per rank. A :class:`ComponentSaveJob` carries all of it
-    explicitly (its pickles were written before the hand-over, so it names none).
+    explicitly (its pickles were written before the hand-over, so it names none; a trainer save that became a job
+    only to carry ``completion_metadata`` names ``dataloader``, as the legacy tuple implies).
     """
     if isinstance(received, ComponentSaveJob):
         return (
@@ -768,6 +809,7 @@ def save_checkpoint_in_background(
             break
 
         state_dict, checkpoint_path, iteration, update_latest, pickled_keys = _resolve_save_job(received_data)
+        completion_metadata = received_data.completion_metadata if isinstance(received_data, ComponentSaveJob) else None
         snapshot = state_dict if isinstance(state_dict, SSDSnapshot) else None
 
         # Save checkpoint and measure time taken.
@@ -780,9 +822,13 @@ def save_checkpoint_in_background(
                 checkpoint_handler.ssd_snapshot = snapshot
                 state_dict = checkpoint_handler.mapped_snapshot.state
             log.info(f"Saving checkpoint to {checkpoint_path}")
-            checkpoint_handler.save_state_dict_worker(
-                state_dict, checkpoint_path, update_latest=update_latest, pickled_keys=pickled_keys
-            )
+            worker_kwargs: dict[str, Any] = {
+                "update_latest": update_latest,
+                "pickled_keys": pickled_keys,
+            }
+            if completion_metadata is not None:
+                worker_kwargs["completion_metadata"] = completion_metadata
+            checkpoint_handler.save_state_dict_worker(state_dict, checkpoint_path, **worker_kwargs)
             succeeded = True
         except Exception as e:
             # Logged from every rank: the ranks that own no unique shard are usually the first to
@@ -922,6 +968,75 @@ def _validate_saved_kv_factor_targets(
         )
 
 
+TEXT_VALUE_SCALE_PREFIX = "text_value_scale_moe_gen."
+_TEXT_SCALE_MODE = TEXT_VALUE_SCALE_PREFIX + "mode_"
+
+
+def _text_scale_target_branches(targets: STATE_DICT_TYPE) -> set[str]:
+    """Top-level model branches (``net`` / ``net_ema``) selected for text-scale checks."""
+    return {name.partition(".")[0] for name in targets if name.startswith(("net.", "net_ema."))}
+
+
+def _legacy_text_scale_mode_keys(saved_keys: Iterable[str], expected_keys: Iterable[str]) -> set[str]:
+    """Return mode-marker keys in ``expected_keys`` omitted by legacy learned-scale checkpoints."""
+    saved = {key for key in saved_keys if TEXT_VALUE_SCALE_PREFIX in key}
+    if any(_TEXT_SCALE_MODE in key for key in saved):
+        return set()
+    return {key for key in expected_keys if _TEXT_SCALE_MODE in key and key.rpartition(".")[0] + ".delta" in saved}
+
+
+def validate_text_value_scale_keys(
+    saved_keys: Iterable[str],
+    expected_keys: Iterable[str],
+    skipped_keys: Collection[str] = (),
+) -> set[str]:
+    """Validate text value scale checkpoint compatibility and return legacy mode keys to omit from reads."""
+    # Earlier ablations used a separate generator text norm. A partial load
+    # must not silently drop those weights and run a different model.
+    saved: set[str] = set()
+    for key in saved_keys:
+        if key == "generator_text_rmsnorm_initial" or key.endswith(
+            (".text_input_layernorm_moe_gen.weight", ".generator_text_rmsnorm_initial")
+        ):
+            raise ValueError("Generator text RMSNorm checkpoint requires its original experiment and model code.")
+        if TEXT_VALUE_SCALE_PREFIX in key:
+            saved.add(key)
+    expected = {key for key in expected_keys if TEXT_VALUE_SCALE_PREFIX in key}
+    skipped = set(skipped_keys) & expected
+    if not saved and expected == skipped:
+        return set()  # Plain graph, or the first warm start from a donor without this intervention.
+    # Older learned scales saved only s0 and delta. Omit just the new mode key
+    # from the read plan, retaining the configured marker for the next save.
+    legacy = _legacy_text_scale_mode_keys(saved, expected)
+    if skipped or saved != expected - legacy:
+        raise ValueError(
+            "Text value scaling checkpoint mismatch. "
+            f"Unmatched or skipped weights (first 3): {sorted((saved - expected) | skipped)[:3]}. "
+            f"Missing weights (first 3): {sorted(expected - legacy - saved)[:3]}. Use the matching experiment."
+        )
+    if legacy:
+        log.warning(
+            f"Legacy text scaling checkpoint has no parameterization tag. Using configured {sorted(legacy)}.",
+            rank0_only=True,
+        )
+    return legacy
+
+
+def _text_scale_load_state(targets: STATE_DICT_TYPE, metadata: Metadata, skip_keys: Collection[str]) -> STATE_DICT_TYPE:
+    """Require matching text value scales on the selected model branches, including EMA remaps."""
+    branches = _text_scale_target_branches(targets)
+    if not branches:
+        return targets  # Optimizer state has its own keys and skip rules.
+
+    saved_keys = (key for key in metadata.state_dict_metadata if key.partition(".")[0] in branches)
+    expected_keys = [key for key in targets if key.partition(".")[0] in branches]
+    skipped_keys = {key for key in expected_keys if any(skip in key for skip in skip_keys)}
+    legacy = validate_text_value_scale_keys(saved_keys, expected_keys, skipped_keys)
+    if legacy:
+        return {key: value for key, value in targets.items() if key not in legacy}
+    return targets
+
+
 class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
     """
     CustomLoadPlanner that supports ignoring keys during checkpoint load.
@@ -1004,7 +1119,9 @@ class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
         )
 
         # Default to [] without a mutable default argument (which would be shared across instances).
-        self.keys_to_skip_loading = keys_to_skip_loading or []
+        # Keep even an empty list shared with the caller. Warm-start metadata can add a
+        # text scale exclusion after planner construction, before the model and optimizer reads.
+        self.keys_to_skip_loading = keys_to_skip_loading if keys_to_skip_loading is not None else []
         self.load_ema_to_reg = load_ema_to_reg
         # When set, prune non-reader leaves so each replicated leaf is read by exactly one rank.
         self.dedup = dedup
@@ -1057,6 +1174,7 @@ class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
 
         # EMA remapping and flattening have already selected the source branch.
         _validate_saved_kv_factor_targets(self.state_dict, self.metadata, self.keys_to_skip_loading)
+        targets = _text_scale_load_state(self.state_dict, self.metadata, self.keys_to_skip_loading)
         if self.require_kv_deltas:
             missing_factors = sorted(
                 key
@@ -1069,7 +1187,7 @@ class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
                     "use a warm start with kv_init to initialize new factors from a factor-free checkpoint"
                 )
         plan = create_default_local_load_plan(
-            state_dict=self._skip_keys_if_found(self.state_dict),
+            state_dict=self._skip_keys_if_found(targets),
             metadata=self.metadata,
             strict=not self.allow_partial_load,
         )
@@ -1815,6 +1933,13 @@ def _check_ema_read_sources(
         )
     if not require_every_source:
         return
+    # Legacy learned text-value-scale checkpoints store s0 and delta without a mode_* marker;
+    # let those reach _text_scale_load_state while keeping missing s0/delta and mode mismatches strict.
+    legacy_mode_keys = _legacy_text_scale_mode_keys(
+        (key for key in checkpoint_keys if key.startswith(_EMA_PREFIX)),
+        missing,
+    )
+    missing = [key for key in missing if key not in legacy_mode_keys]
     if missing:
         shown = ", ".join(missing[:10]) + (f", ... ({len(missing)} in total)" if len(missing) > 10 else "")
         raise ValueError(
@@ -1822,6 +1947,469 @@ def _check_ema_read_sources(
             f"weights, which would keep their initial values: {shown}. Add them to keys_to_skip_loading if "
             f"that is intended. {hint}"
         )
+
+
+def _validate_model_save_key_filter(raw_filter: Any) -> list[str]:
+    """Validate and normalize ``checkpoint.model_save_key_filter`` into a list of non-empty substrings."""
+    if raw_filter is None:
+        return []
+    if isinstance(raw_filter, (str, bytes, Mapping)) or not isinstance(raw_filter, Iterable):
+        raise ValueError(f"checkpoint.model_save_key_filter must be a sequence of strings, got {raw_filter!r}")
+    normalized: list[str] = []
+    for item in raw_filter:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"checkpoint.model_save_key_filter entries must be non-empty strings, got {item!r}")
+        normalized.append(item)
+    return normalized
+
+
+def _filter_state_dict_keys(state_dict: dict[str, Any], key_filter: list[str]) -> dict[str, Any]:
+    """Keep the entries whose key contains any substring of ``key_filter``; none matching is an error."""
+    kept = {key: value for key, value in state_dict.items() if any(s in key for s in key_filter)}
+    if not kept:
+        raise ValueError(f"model_save_key_filter {key_filter} matches no model state key.")
+    return kept
+
+
+def _validate_trainable_keys_covered(model: Any, model_state: dict[str, Any], key_filter: list[str]) -> None:
+    """Verify every trainable parameter present in ``model_state`` is covered by ``key_filter``."""
+    named_parameters: Any = getattr(model, "named_parameters", None)
+    if not callable(named_parameters):
+        return
+    uncovered: list[str] = []
+    entries: Any = named_parameters()
+    for raw_name, parameter in entries:
+        if not getattr(parameter, "requires_grad", False):
+            continue
+        clean = raw_name.replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", "")
+        if clean in model_state and not any(substr in clean for substr in key_filter):
+            uncovered.append(clean)
+    if uncovered:
+        raise ValueError(
+            f"checkpoint.model_save_key_filter={key_filter!r} does not cover {len(uncovered)} trainable "
+            f"parameter(s) that would be lost on resume, e.g. {sorted(uncovered)[:5]}"
+        )
+
+
+def _validate_filtered_kv_factor_pairs(full_keys: Iterable[str], kept_keys: Iterable[str]) -> None:
+    """Refuse a ``model_save_key_filter`` that saves only one half of a complementary K/V factor pair."""
+    full_pairs: dict[str, set[str]] = {}
+    for key in full_keys:
+        parsed = split_kv_delta_name(key)
+        if parsed is not None:
+            full_pairs.setdefault(parsed[0], set()).add(parsed[1])
+    kept_pairs: dict[str, set[str]] = {}
+    for key in kept_keys:
+        parsed = split_kv_delta_name(key)
+        if parsed is not None:
+            kept_pairs.setdefault(parsed[0], set()).add(parsed[1])
+    partial = sorted(
+        prefix
+        for prefix, full_kinds in full_pairs.items()
+        if full_kinds == {"a", "b"} and len(kept_pairs.get(prefix, set())) == 1
+    )
+    if partial:
+        raise ValueError(
+            f"checkpoint.model_save_key_filter keeps only one complementary K/V factor for {len(partial)} "
+            f"projection(s) (e.g. {partial[:5]}), which would produce an unloadable checkpoint."
+        )
+
+
+def _validate_skip_keys_covered_by_filter(
+    state_keys: Iterable[str],
+    keys_to_skip_loading: list[str],
+    key_filter: list[str],
+    *,
+    read_ema_into_reg: bool = False,
+    copy_ema_to_reg: bool = False,
+) -> None:
+    """Reject ``keys_to_skip_loading`` entries that skip frozen keys omitted by ``model_save_key_filter``.
+
+    When ``read_ema_into_reg=True`` or ``copy_ema_to_reg=True``, ``net.*`` weights are sourced from
+    ``net_ema.*``, so skip patterns are evaluated against both the destination key and its effective EMA source.
+    """
+    if not keys_to_skip_loading or not key_filter:
+        return
+    uncovered: list[str] = []
+    for dest_key in state_keys:
+        ema_source = (
+            _to_ema_key(dest_key)
+            if (read_ema_into_reg or copy_ema_to_reg) and dest_key.startswith(_REG_PREFIX)
+            else dest_key
+        )
+        if any(skip in dest_key or skip in ema_source for skip in keys_to_skip_loading) and not any(
+            flt in dest_key for flt in key_filter
+        ):
+            uncovered.append(dest_key)
+    if uncovered:
+        uncovered.sort()
+        raise ValueError(
+            f"checkpoint.keys_to_skip_loading={keys_to_skip_loading!r} skips {len(uncovered)} model key(s) "
+            f"outside checkpoint.model_save_key_filter={key_filter!r} (e.g. {uncovered[:5]}), which would leave "
+            "frozen weights uninitialized and unsaved."
+        )
+
+
+def _is_legacy_adapter_only_checkpoint(model: ModelStatePort, ckpt_keys: Iterable[str]) -> bool:
+    """Return True when a DCP model checkpoint contains LoRA adapter tensors but zero base model parameters.
+
+    Positively identifies legacy metadata-free adapter-only checkpoints on full-model load paths while
+    leaving ordinary permissive partial full-model warm starts unaffected.
+    """
+    ckpt_key_set = set(ckpt_keys)
+    if not any("lora_" in k for k in ckpt_key_set):
+        return False
+    net = getattr(model, "net", model)
+    if not isinstance(net, nn.Module):
+        return False
+    base_param_keys: set[str] = set()
+    for name, _ in net.named_parameters():
+        if "lora_" in name:
+            continue
+        clean = name.replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", "")
+        base_param_keys.add(f"{_REG_PREFIX}{clean}")
+        if ".base_layer." in clean:
+            base_param_keys.add(f"{_REG_PREFIX}{clean.replace('.base_layer.', '.')}")
+    if not base_param_keys:
+        return False
+    return not any(k in ckpt_key_set or _to_ema_key(k) in ckpt_key_set for k in base_param_keys)
+
+
+def _refuse_legacy_adapter_only_checkpoint(
+    model: ModelStatePort,
+    ckpt_keys: Iterable[str],
+    checkpoint_path: str,
+) -> None:
+    """Raise ``ValueError`` if ``ckpt_keys`` identifies a metadata-free adapter-only checkpoint."""
+    if _is_legacy_adapter_only_checkpoint(model, ckpt_keys):
+        raise ValueError(
+            f"Checkpoint {checkpoint_path} contains only LoRA adapter weights without frozen base model "
+            "parameters (legacy adapter-only checkpoint without model_save_key_filter metadata); refusing to "
+            "load it as a full-model checkpoint even with strict_resume=False. Configure "
+            "checkpoint.model_save_key_filter and checkpoint.load_path (frozen base), or use the inference "
+            "LoRA overlay loader."
+        )
+
+
+def _normalize_s3_checkpoint_dir(uri: str) -> str:
+    """Normalize an ``s3://`` checkpoint directory URI without collapsing meaningful ``//`` key segments."""
+    stripped = uri.strip()
+    if not stripped.startswith("s3://"):
+        raise ValueError(f"Expected s3:// URI, got {uri!r}.")
+    rest = stripped[len("s3://") :]
+    if not rest or rest.startswith("/"):
+        raise ValueError(f"Invalid S3 checkpoint URI (missing bucket): {uri!r}.")
+    if "?" in rest or "#" in rest or "\\" in rest:
+        raise ValueError(f"Invalid S3 checkpoint URI: {uri!r}.")
+    if "//" in rest:
+        raise ValueError(
+            f"Ambiguous S3 checkpoint URI with empty path segment ('//'): {uri!r}. "
+            "Pass a canonical s3://<bucket>/<prefix> URI without duplicate slashes."
+        )
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    if not rest:
+        raise ValueError(f"Invalid S3 checkpoint URI: {uri!r}.")
+    return f"s3://{rest}"
+
+
+def resolve_dcp_iter_and_model_dirs(checkpoint_path: str) -> tuple[str, str]:
+    """Resolve a DCP checkpoint path (iteration dir or ``.../model``) to ``(iter_dir, model_dir)``.
+
+    Inspects the raw trailing ``/model`` component before resolving symlinks so an alias pointing to an
+    iteration directory literally named ``model`` is not stripped a second time.
+    """
+    raw = checkpoint_path.strip()
+    if not raw:
+        raise ValueError("checkpoint_path must be non-empty")
+    if raw.startswith("s3://"):
+        norm = _normalize_s3_checkpoint_dir(raw)
+        if norm.endswith("/model"):
+            return norm[: -len("/model")], norm
+        return norm, f"{norm}/model"
+    if raw.startswith(("http://", "https://")):
+        norm = raw.rstrip("/")
+        if norm.endswith("/model"):
+            return norm[: -len("/model")], norm
+        return norm, f"{norm}/model"
+    stripped = raw.rstrip("/") or "/"
+    if stripped == "model" or os.path.basename(stripped) == "model":
+        parent_part = os.path.dirname(stripped) or "."
+        iter_dir = os.path.realpath(parent_part)
+    else:
+        iter_dir = os.path.realpath(stripped)
+    return iter_dir, os.path.join(iter_dir, "model")
+
+
+def assert_dcp_checkpoint_not_in_flight(
+    checkpoint_dir: str,
+    *,
+    backend_key: str | None = None,
+    credential_path: str | None = None,
+) -> None:
+    """Refuse a DCP checkpoint directory with an active saving or deletion marker."""
+    stripped = checkpoint_dir.strip()
+    if stripped.startswith(("http://", "https://")):
+        raise ValueError(f"Cannot verify in-flight markers for HTTP(S) checkpoint {checkpoint_dir!r}.")
+    is_s3 = stripped.startswith("s3://")
+    backend_args = (
+        {"backend": "s3", "s3_credential_path": credential_path or ""} if is_s3 and backend_key is None else None
+    )
+    base_prefix = _normalize_s3_checkpoint_dir(stripped) if is_s3 else os.path.realpath(stripped)
+    for bad_marker, reason in (
+        (DELETING_MARKER, "deletion in progress"),
+        (SAVING_MARKER, "incomplete save in progress"),
+    ):
+        marker_path = f"{base_prefix}/{bad_marker}" if is_s3 else os.path.join(base_prefix, bad_marker)
+        if easy_io.exists(marker_path, backend_args=backend_args, backend_key=backend_key):
+            raise RuntimeError(f"Refusing to load checkpoint {checkpoint_dir!r}: {reason} ({bad_marker} is present).")
+
+
+def _s3_object_version_token(etag: Any, last_modified: Any) -> str:
+    """Normalize an S3 object's ETag (or last-modified fallback) into a stable string token."""
+    cleaned_etag = str(etag or "").strip().strip('"')
+    if cleaned_etag:
+        return cleaned_etag
+    if hasattr(last_modified, "isoformat"):
+        return str(last_modified.isoformat())
+    return str(last_modified or "")
+
+
+def _hash_file_edge_sample(path: Path, sample_bytes: int = 65536) -> str:
+    """Hash a file's size plus head and tail windows (<=128 KiB total) in O(1) I/O, independent of inode/mtime."""
+    hasher = hashlib.sha256()
+    size = path.stat().st_size
+    hasher.update(str(size).encode("ascii"))
+    with path.open("rb") as fh:
+        if size <= 2 * sample_bytes:
+            hasher.update(fh.read())
+        else:
+            hasher.update(fh.read(sample_bytes))
+            fh.seek(size - sample_bytes)
+            hasher.update(fh.read(sample_bytes))
+    return hasher.hexdigest()
+
+
+def _local_dcp_fs_stamp(checkpoint_dir: str, *, model_dir: str | None = None) -> tuple[Any, ...] | None:
+    """Cheap local filesystem stat stamp (including inode/mtime) for detecting concurrent writes during one read."""
+    raw_uri = checkpoint_dir.strip()
+    if raw_uri.startswith(("s3://", "http://", "https://")):
+        return None
+    base_path = Path(os.path.realpath(raw_uri))
+    resolved_model_dir = Path(os.path.realpath(model_dir)) if model_dir is not None else (base_path / "model")
+    metadata_file = resolved_model_dir / ".metadata"
+    if not metadata_file.is_file():
+        return None
+    meta_st = metadata_file.stat()
+    metadata = FileSystemReader(str(resolved_model_dir)).read_metadata()
+    rels = sorted({Path(info.relative_path).as_posix() for info in (metadata.storage_data or {}).values()})
+    shards = tuple(
+        (rel, (st := (resolved_model_dir / rel).stat()).st_size, st.st_mtime_ns, st.st_ino)
+        for rel in rels
+        if (resolved_model_dir / rel).is_file()
+    )
+    return ((meta_st.st_size, meta_st.st_mtime_ns, meta_st.st_ino), shards)
+
+
+def compute_dcp_checkpoint_fingerprint(
+    checkpoint_dir: str,
+    *,
+    backend_key: str | None = None,
+    credential_path: str | None = None,
+    model_dir: str | None = None,
+) -> str:
+    """Compute a portable, lightweight generation fingerprint of a DCP checkpoint without full-shard scans.
+
+    - Local checkpoints verify ``model/.metadata`` via the restricted framework ``FileSystemReader``, hash
+      the small ``.metadata`` and ``checkpoint_complete.json`` files, and record ``(rel_path, size, head+tail
+      64 KiB sample hash)`` per metadata-referenced shard — O(1) I/O per shard and independent of filesystem
+      inode/mtime so byte-identical backup restores resume cleanly while in-place replacements are rejected.
+    - S3 checkpoints list ``model/`` objects and ``checkpoint_complete.json`` via ``MSCBackend`` or
+      ``Boto3Backend`` with transient retries and hash sorted ``(rel_key, size, etag)`` metadata.
+    """
+    from cosmos_framework.runtime.io.transient_retry import retry_on_transient_error
+
+    raw_uri = checkpoint_dir.strip()
+    if raw_uri.startswith(("http://", "https://")):
+        raise ValueError(f"Cannot compute DCP checkpoint fingerprint for HTTP(S) URI {checkpoint_dir!r}.")
+    if raw_uri.startswith("s3://"):
+        base_uri = _normalize_s3_checkpoint_dir(raw_uri)
+        model_uri = f"{base_uri}/model/"
+        marker_uri = f"{base_uri}/{COMPLETION_MARKER}"
+        backend_args = {"backend": "s3", "s3_credential_path": credential_path or ""} if backend_key is None else None
+        file_backend = easy_io.get_file_backend(model_uri, backend_args=backend_args, backend_key=backend_key)
+
+        storage_client = getattr(file_backend, "_storage_client", None)
+        if storage_client is not None and hasattr(file_backend, "_translate_filepath"):
+            raw_no_scheme = model_uri.removeprefix("s3://")
+            translated_model = file_backend._translate_filepath(model_uri)
+            if translated_model.rstrip("/") != raw_no_scheme.rstrip("/"):
+                raise ValueError(
+                    f"S3 checkpoint URI {checkpoint_dir!r} was remapped by backend path_mapping to "
+                    f"{translated_model!r}, diverging from S3StorageReader. Pass the canonical s3://<bucket>/... URI."
+                )
+            model_prefix = translated_model.removesuffix("/") + "/"
+            marker_path = file_backend._translate_filepath(marker_uri)
+
+            def _list_msc() -> tuple[list[list[Any]], list[Any] | None]:
+                objs: list[list[Any]] = []
+                for meta in storage_client.list(path=model_prefix, include_directories=False, include_url_prefix=False):
+                    if getattr(meta, "type", "file") != "file":
+                        continue
+                    rel_key = str(meta.key).removeprefix(model_prefix)
+                    if rel_key:
+                        objs.append(
+                            [
+                                rel_key,
+                                int(meta.content_length),
+                                _s3_object_version_token(
+                                    getattr(meta, "etag", None), getattr(meta, "last_modified", None)
+                                ),
+                            ]
+                        )
+                objs.sort(key=lambda entry: entry[0])
+                m_entry: list[Any] | None = None
+                try:
+                    m_meta = storage_client.info(path=marker_path, strict=True)
+                    m_entry = [
+                        int(m_meta.content_length),
+                        _s3_object_version_token(getattr(m_meta, "etag", None), getattr(m_meta, "last_modified", None)),
+                    ]
+                except FileNotFoundError:
+                    m_entry = None
+                return objs, m_entry
+
+            model_objects, marker_entry = retry_on_transient_error(_list_msc, f"fingerprint({checkpoint_dir})")
+        else:
+            s3_client = getattr(getattr(file_backend, "_client", None), "_client", None)
+            if s3_client is None:
+                raise RuntimeError(
+                    f"Cannot fingerprint S3 checkpoint {checkpoint_dir!r}: unsupported backend "
+                    f"{type(file_backend).__name__}."
+                )
+            mapped_model = file_backend._map_path(model_uri) if hasattr(file_backend, "_map_path") else model_uri
+            mapped_marker = file_backend._map_path(marker_uri) if hasattr(file_backend, "_map_path") else marker_uri
+            if mapped_model.rstrip("/") != model_uri.rstrip("/"):
+                raise ValueError(
+                    f"S3 checkpoint URI {checkpoint_dir!r} was remapped by backend path_mapping to "
+                    f"{mapped_model!r}, diverging from S3StorageReader. Pass the canonical s3://<bucket>/... URI."
+                )
+            bucket, _, model_prefix = mapped_model[5:].partition("/")
+            model_prefix = model_prefix.removesuffix("/") + "/"
+            marker_bucket, _, marker_key = mapped_marker[5:].partition("/")
+
+            def _list_boto3() -> tuple[list[list[Any]], list[Any] | None]:
+                objs: list[list[Any]] = []
+                continuation_token: str | None = None
+                while True:
+                    req_kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": model_prefix}
+                    if continuation_token is not None:
+                        req_kwargs["ContinuationToken"] = continuation_token
+                    resp = s3_client.list_objects_v2(**req_kwargs)
+                    for item in resp.get("Contents", []):
+                        rel_key = item["Key"][len(model_prefix) :]
+                        if rel_key:
+                            objs.append(
+                                [
+                                    rel_key,
+                                    int(item["Size"]),
+                                    _s3_object_version_token(item.get("ETag"), item.get("LastModified")),
+                                ]
+                            )
+                    if resp.get("IsTruncated"):
+                        continuation_token = resp.get("NextContinuationToken")
+                    else:
+                        break
+                objs.sort(key=lambda entry: entry[0])
+                m_entry: list[Any] | None = None
+                marker_resp = s3_client.list_objects_v2(Bucket=marker_bucket, Prefix=marker_key, MaxKeys=5)
+                for item in marker_resp.get("Contents", []):
+                    if item["Key"] == marker_key:
+                        m_entry = [
+                            int(item["Size"]),
+                            _s3_object_version_token(item.get("ETag"), item.get("LastModified")),
+                        ]
+                        break
+                return objs, m_entry
+
+            model_objects, marker_entry = retry_on_transient_error(_list_boto3, f"fingerprint({checkpoint_dir})")
+
+        if not any(entry[0] == ".metadata" for entry in model_objects):
+            raise FileNotFoundError(f"Checkpoint {checkpoint_dir!r} is missing model/.metadata.")
+        payload = {"scheme": "s3", "completion_marker": marker_entry, "model_objects": model_objects}
+        return "sha256:" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    base_path = Path(os.path.realpath(raw_uri))
+    resolved_model_dir = Path(os.path.realpath(model_dir)) if model_dir is not None else (base_path / "model")
+    metadata_file = resolved_model_dir / ".metadata"
+    if not metadata_file.is_file():
+        raise FileNotFoundError(f"Checkpoint {checkpoint_dir!r} is missing model/.metadata.")
+    metadata = FileSystemReader(str(resolved_model_dir)).read_metadata()
+    metadata_sha = hashlib.sha256(metadata_file.read_bytes()).hexdigest()
+    referenced_rels = sorted(
+        {Path(storage_info.relative_path).as_posix() for storage_info in (metadata.storage_data or {}).values()}
+    )
+    shard_entries: list[list[Any]] = []
+    for rel_path in referenced_rels:
+        shard_path = resolved_model_dir / rel_path
+        if not shard_path.is_file():
+            raise FileNotFoundError(f"Checkpoint {checkpoint_dir!r} is missing referenced shard {rel_path!r}.")
+        shard_entries.append([rel_path, shard_path.stat().st_size, _hash_file_edge_sample(shard_path)])
+    marker_file = base_path / COMPLETION_MARKER
+    marker_sha = hashlib.sha256(marker_file.read_bytes()).hexdigest() if marker_file.is_file() else None
+    payload = {
+        "scheme": "local",
+        "metadata_sha256": metadata_sha,
+        "completion_marker_sha256": marker_sha,
+        "shards": shard_entries,
+    }
+    return "sha256:" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _canonicalize_locked_base_path(path: str) -> str:
+    """Normalize a concrete base checkpoint directory for storage in completion markers."""
+    stripped = path.strip().rstrip("/")
+    if "://" in stripped:
+        return stripped
+    return os.path.abspath(os.path.normpath(stripped))
+
+
+def _base_path_matches_configured_load_path(
+    locked_base: str,
+    configured_load_path: str,
+    load_bucket: str | None,
+) -> bool:
+    """Return whether a marker-locked base iteration path belongs to the configured ``load_path``.
+
+    When ``configured_load_path`` already names a concrete iteration (``iter_*`` / ``epoch_*``), exact
+    equality is required. When it names a job root (e.g. a directory whose ``latest_checkpoint.txt`` may
+    advance independently), ``locked_base`` must be an iteration directly under that job root (either
+    ``<root>/<iter>`` or ``<root>/checkpoints/<iter>``); standalone non-``/checkpoints`` base directories
+    still match themselves.
+    """
+    locked = locked_base.strip().rstrip("/")
+    configured = configured_load_path.strip().rstrip("/")
+    if load_bucket and not configured.startswith("s3://") and not os.path.isabs(configured):
+        configured = f"s3://{load_bucket}/{configured}"
+    if "://" in configured or "://" in locked:
+        if re.search(r"/(?:iter_\d+|epoch_\d+)$", configured):
+            return locked == configured
+        if locked == configured:
+            return not configured.endswith("/checkpoints")
+        if not locked.startswith(f"{configured}/"):
+            return False
+        suffix = locked[len(configured) :]
+        return re.fullmatch(r"(?:/checkpoints)?/(?:iter_\d+|epoch_\d+)", suffix) is not None
+    locked_abs = os.path.abspath(os.path.normpath(locked))
+    configured_abs = os.path.abspath(os.path.normpath(configured))
+    if re.search(r"/(?:iter_\d+|epoch_\d+)$", configured_abs):
+        return locked_abs == configured_abs
+    if locked_abs == configured_abs:
+        return os.path.basename(configured_abs) != "checkpoints" or os.path.isdir(os.path.join(configured_abs, "model"))
+    if not locked_abs.startswith(f"{configured_abs}{os.sep}"):
+        return False
+    suffix = locked_abs[len(configured_abs) :].replace(os.sep, "/")
+    return re.fullmatch(r"(?:/checkpoints)?/(?:iter_\d+|epoch_\d+)", suffix) is not None
 
 
 def _copy_ema_weights_to_reg(state_dict: STATE_DICT_TYPE) -> None:
@@ -1887,6 +2475,12 @@ class DistributedCheckpointer(AbstractCheckpointer):
         # separately instead of inheriting a capability their signature lacks.
         return type(self).load is DistributedCheckpointer.load
 
+    @property
+    def supports_model_save_key_filter(self) -> bool:
+        # Subclasses that replace save() or load() (e.g. distillation) do not run the
+        # base filtered-save / base-restore path unless they explicitly opt in.
+        return type(self).save is DistributedCheckpointer.save and type(self).load is DistributedCheckpointer.load
+
     CHECKPOINT_KEYS = ["model", "optim", "scheduler", "trainer", "dataloader"]
 
     def __init__(
@@ -1895,9 +2489,11 @@ class DistributedCheckpointer(AbstractCheckpointer):
         config_job: JobConfig,
         callbacks: Optional[CallBackGroup] = None,
         disable_async: bool = False,
+        skip_keys_from_checkpoint: str | None = None,
     ):
         super().__init__(config_checkpoint, config_job, callbacks)
         self.config_checkpoint = config_checkpoint
+        self.skip_keys_from_checkpoint = skip_keys_from_checkpoint
         # Completion notification for callers without a CallBackGroup: receives every finished save's receipt
         # (synchronous saves and background saves alike, failures included) after the callbacks have seen it. An
         # attribute, not a constructor argument: the constructor is the serialized `checkpoint.type` LazyCall and its
@@ -1907,6 +2503,30 @@ class DistributedCheckpointer(AbstractCheckpointer):
         # Set by save_components() around the hand-over to the background writer, so the enqueued job carries the
         # caller's iteration and latest-pointer decision instead of the trainer-component defaults.
         self._component_save_hints: tuple[int, bool, tuple[str, ...]] | None = None
+        self._pending_completion_metadata: dict[str, Any] | None = None
+        self._locked_base_checkpoint_path: str | None = None
+        self._locked_base_checkpoint_fingerprint: str | None = None
+        self._locked_base_kv_conversion: dict[str, Any] | None = None
+        self._last_warm_start_kv_conversion: dict[str, Any] | None = None
+        self._validated_trainable_filter_coverage: bool = False
+        model_key_filter = self._model_save_key_filter()
+        if model_key_filter:
+            if not self.supports_model_save_key_filter:
+                raise ValueError(
+                    f"{type(self).__name__} does not support checkpoint.model_save_key_filter={model_key_filter!r}."
+                )
+            if not self.load_path:
+                raise ValueError("checkpoint.model_save_key_filter requires a non-empty DCP checkpoint.load_path.")
+            if str(self.load_path).endswith(".pt"):
+                raise ValueError(
+                    f"checkpoint.model_save_key_filter requires a DCP base checkpoint in checkpoint.load_path, "
+                    f"got legacy single-file checkpoint {self.load_path!r}."
+                )
+            if "model" in (config_checkpoint.keys_not_to_resume or []):
+                raise ValueError(
+                    "checkpoint.model_save_key_filter cannot be combined with 'model' in "
+                    "checkpoint.keys_not_to_resume because the frozen base model must be loaded from load_path."
+                )
         if config_checkpoint.load_ema_to_reg and config_checkpoint.load_training_state:
             raise ValueError(
                 "load_ema_to_reg=True requires load_training_state=False. "
@@ -1990,28 +2610,10 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
         elif self.load_path and not str(self.load_path).endswith(".pt"):
             # 2. Warm Start: Resume training from a different model's checkpoint
-            # specified by `load_path`.
-            checkpoint_path = self.load_path
-
-            if self.load_s3_backend_key and not str(checkpoint_path).startswith("s3://"):
-                checkpoint_path = f"s3://{self.config_checkpoint.load_from_object_store.bucket}/{checkpoint_path}"
-
-                # If the path doesn't end with specific checkpoint, read the latest
-                # checkpoint file to determine the most recent checkpoint iteration.
-                if not re.search(r"/checkpoints/(?:iter_\d{9}|epoch_\d+)/?$", checkpoint_path):
-                    old_ckpt_path = checkpoint_path
-                    latest_ckpt_path = os.path.join(checkpoint_path, "checkpoints/latest_checkpoint.txt")
-
-                    # If the latest checkpoint file exists, use it to determine the
-                    # checkpoint path. Otherwise, use the original path.
-                    if easy_io.exists(latest_ckpt_path, backend_key=self.load_s3_backend_key):
-                        checkpoint_file = easy_io.load(latest_ckpt_path, backend_key=self.load_s3_backend_key).strip()
-                        checkpoint_path = f"{checkpoint_path}/checkpoints/{checkpoint_file}"
-                    else:
-                        log.warning(f"Latest checkpoint file {latest_ckpt_path} not found, load from {old_ckpt_path}")
-                        checkpoint_path = old_ckpt_path
-
-            source = self._warm_start_load_source(checkpoint_path)
+            # specified by `load_path`. Resolve latest_checkpoint.txt on rank 0 so every rank loads
+            # the same concrete base iteration even if the base job advances its pointer concurrently.
+            resolved_warm_start = self._run_rank0_and_broadcast(self._resolve_warm_start_path)
+            source = self._warm_start_load_source(resolved_warm_start)
             if self.load_training_state:
                 resume_keys.extend(self.CHECKPOINT_KEYS)
             else:
@@ -2021,6 +2623,127 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
         resume_keys = self._filter_resume_keys(set(resume_keys), self.CHECKPOINT_KEYS, source)
         return resume_keys, source
+
+    def _resolve_warm_start_path(self) -> str:
+        """Resolve ``load_path`` to a concrete base checkpoint directory on the load store."""
+        checkpoint_path = self.load_path
+        assert checkpoint_path is not None
+        raw_path = str(checkpoint_path)
+        has_filter = bool(self._model_save_key_filter())
+
+        if self.load_s3_backend_key:
+            was_prefixed = raw_path.startswith("s3://")
+            if not was_prefixed:
+                raw_path = f"s3://{self.config_checkpoint.load_from_object_store.bucket}/{raw_path}"
+            # Preserve existing base behavior for unfiltered s3:// URIs; resolve latest_checkpoint.txt for
+            # relative object-store paths (existing behavior) and filtered s3:// job roots.
+            if (not was_prefixed or has_filter) and not re.search(
+                r"/checkpoints/(?:iter_\d{9}|epoch_\d+)/?$", raw_path
+            ):
+                old_ckpt_path = raw_path
+                latest_ckpt_path = os.path.join(old_ckpt_path, "checkpoints/latest_checkpoint.txt")
+
+                if easy_io.exists(latest_ckpt_path, backend_key=self.load_s3_backend_key):
+                    checkpoint_file = easy_io.load(latest_ckpt_path, backend_key=self.load_s3_backend_key).strip()
+                    return f"{old_ckpt_path.rstrip('/')}/checkpoints/{checkpoint_file}"
+                log.warning(f"Latest checkpoint file {latest_ckpt_path} not found, load from {old_ckpt_path}")
+                return old_ckpt_path
+            return raw_path
+
+        if not raw_path.startswith("s3://"):
+            # Preserve existing base selection for ordinary unfiltered warm starts, and always prefer an
+            # explicitly usable local checkpoint directory (`<load_path>/model`) over any latest pointer.
+            has_direct_model = os.path.isdir(os.path.join(raw_path, "model"))
+            if has_filter and not has_direct_model:
+                resolved = raw_path
+                if not re.search(r"/(?:iter_\d+|epoch_\d+)/?$", raw_path):
+                    latest_local = os.path.join(raw_path, "checkpoints", "latest_checkpoint.txt")
+                    if os.path.isfile(latest_local):
+                        checkpoint_file = easy_io.load(latest_local).strip()
+                        resolved = os.path.join(raw_path, "checkpoints", checkpoint_file)
+                    else:
+                        latest_direct = os.path.join(raw_path, "latest_checkpoint.txt")
+                        if os.path.isfile(latest_direct):
+                            checkpoint_file = easy_io.load(latest_direct).strip()
+                            resolved = os.path.join(raw_path, checkpoint_file)
+                return _canonicalize_locked_base_path(resolved)
+            return raw_path
+
+        return raw_path
+
+    @staticmethod
+    def _run_rank0_and_broadcast(fn: Callable[[], Any]) -> Any:
+        """Run a metadata preflight on rank 0 and share the result (or a serializable error) across every rank."""
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+            return fn()
+        payload: list[Any] = [None, None]
+        if dist.get_rank() == 0:
+            try:
+                payload[0] = fn()
+            except Exception as error:  # noqa: BLE001 - serialize as primitive strings so broadcast cannot fail
+                payload[1] = (type(error).__name__, str(error))
+        dist.broadcast_object_list(payload, src=0)
+        if payload[1] is not None:
+            err_type, err_msg = payload[1]
+            if err_type == "ValueError":
+                raise ValueError(err_msg)
+            if err_type == "FileNotFoundError":
+                raise FileNotFoundError(err_msg)
+            raise RuntimeError(f"{err_type}: {err_msg}")
+        return payload[0]
+
+    def _keys_to_skip_for_source(self, source: CheckpointLoadSource) -> list[str]:
+        # A repair may be specific to one donor even when a continuation uses load_path.
+        donor = getattr(self, "skip_keys_from_checkpoint", None)
+        if not source.warm_start:
+            return []
+        if donor is None:
+            return list(self.config_checkpoint.keys_to_skip_loading or ())
+        load_bucket = (
+            self.config_checkpoint.load_from_object_store.bucket if getattr(self, "load_s3_backend_key", None) else None
+        )
+        normalized_donor = donor.strip().rstrip("/")
+        if load_bucket and not normalized_donor.startswith("s3://") and not os.path.isabs(normalized_donor):
+            normalized_donor = f"s3://{load_bucket}/{normalized_donor}"
+        # Preserve exact canonical donor matches (including standalone S3 paths ending in
+        # /checkpoints) before falling back to job-root matching for resolved iterations.
+        if _canonicalize_locked_base_path(normalized_donor) == _canonicalize_locked_base_path(
+            source.path
+        ) or _base_path_matches_configured_load_path(source.path, donor, load_bucket):
+            return list(self.config_checkpoint.keys_to_skip_loading or ())
+        return []
+
+    def _model_save_key_filter(self) -> list[str]:
+        """Substrings selecting the saved model keys; empty saves (and resumes) the whole model."""
+        return _validate_model_save_key_filter(getattr(self.config_checkpoint, "model_save_key_filter", None))
+
+    def _read_source_completion_marker(self, source: CheckpointLoadSource) -> dict[str, Any] | None:
+        """Read ``COMPLETION_MARKER`` under ``source.path`` using ``source.backend_key`` if present."""
+        marker = os.path.join(source.path, COMPLETION_MARKER)
+        if not easy_io.exists(marker, backend_key=source.backend_key):
+            return None
+        content = easy_io.load(marker, file_format="json", backend_key=source.backend_key)
+        return content if isinstance(content, dict) else None
+
+    def _refuse_filtered_warm_start_source(self, source: CheckpointLoadSource) -> None:
+        """Refuse to warm-start the model from a checkpoint that was saved with ``model_save_key_filter``.
+
+        Such a checkpoint holds only the keys its filter selected. With ``strict_resume=False`` the partial load
+        would leave every other model key at its initial value without an error, and a job that sets a filter
+        itself would then record that checkpoint as its frozen base. The completion marker of ``source`` says
+        whether it is filtered, so this does not depend on ``strict_resume``; a source without a marker, or
+        whose marker records no filter, is accepted as before.
+        """
+        marker = self._run_rank0_and_broadcast(lambda: self._read_source_completion_marker(source))
+        source_filter = marker.get("model_save_key_filter") if marker is not None else None
+        if not source_filter:
+            return
+        recorded_base = marker.get("base_checkpoint_path") if marker is not None else None
+        raise ValueError(
+            f"Checkpoint {source.path} was saved with model_save_key_filter={source_filter!r}: it holds only "
+            "those model keys and cannot initialize a model on its own. Point checkpoint.load_path at the full "
+            f"checkpoint it was trained on (its completion marker records base_checkpoint_path={recorded_base!r})."
+        )
 
     def _checkpoint_location(self, checkpoint_file: str) -> str:
         """The directory a save writes into: a name under ``save_dirname`` (the trainer's ``iter_*``/``epoch_*``), or a
@@ -2326,6 +3049,225 @@ class DistributedCheckpointer(AbstractCheckpointer):
             f"{len(candidates)} earlier {kind}_* checkpoints in {self.save_dirname} is complete."
         )
 
+    def _load_model_component(
+        self,
+        model: ModelStatePort,
+        source: CheckpointLoadSource,
+        cur_key_ckpt_full_path: str,
+        storage_reader: Any,
+        load_planner: Any,
+        keys_to_skip_loading: list[str],
+        global_rank: int,
+        *,
+        key_filter: list[str] | None = None,
+        omitted_key_filter: list[str] | None = None,
+    ) -> None:
+        """Load the ``model`` component of ``source`` into ``model``.
+
+        Preserves both the EMA-module and direct-EMA (``ema.enabled=False``) warm-start routes.
+        With ``key_filter`` only model keys containing one of its substrings are read (a checkpoint
+        saved with ``model_save_key_filter``); every other model key keeps its current value.
+        """
+        log.info("- Loading the model...")
+        _model_wrapper = ModelWrapper(model)
+        _state_dict = _model_wrapper.state_dict()
+        if key_filter:
+            _state_dict = _filter_state_dict_keys(_state_dict, key_filter)
+        # EMA weights requested for a model built without the EMA module (ema.enabled=False,
+        # e.g. a sample-only / evaluation read): read the checkpoint's net_ema.* straight into
+        # the regular parameters instead of building an fp32 EMA copy just to copy from it.
+        # Warm start only, for the same reason as the EMA->reg copy below.
+        read_ema_into_reg = (
+            self.config_checkpoint.load_ema_to_reg
+            and source.warm_start
+            and not any(k.startswith(_EMA_PREFIX) for k in _state_dict)
+        )
+        # Reuse metadata across warm-start pre-load checks; S3 reads download and deserialize it.
+        # Keep same-job resumes (warm_start=False) free of pre-reads outside load_dcp_state_dict
+        # so rank-local metadata read errors stay inside its rank-wide failure exchange.
+        coord_filtered = bool(omitted_key_filter or key_filter) and dist.is_initialized()
+        model_metadata = None
+        delta_init = self.config_checkpoint.kv_init if source.warm_start else None
+        kv_n_rep_by_fqn: dict[str, int] = {}
+        delta_targets: dict[str, torch.Tensor] = {}
+        preflight_error: BaseException | None = None
+        try:
+            model_metadata = storage_reader.read_metadata() if source.warm_start else None
+            if model_metadata is not None:
+                if read_ema_into_reg:
+                    log.info("load_ema_to_reg: model has no net_ema; reading net_ema.* into net.* directly.")
+                    _state_dict = _ema_read_targets(_state_dict)
+                net = getattr(model, "net", None)
+                branches = _text_scale_target_branches(_state_dict)
+                if (
+                    branches
+                    and getattr(net, "text_value_scale_moe_gen", None) is not None
+                    and not any(
+                        TEXT_VALUE_SCALE_PREFIX in k and k.partition(".")[0] in branches
+                        for k in model_metadata.state_dict_metadata
+                    )
+                    and TEXT_VALUE_SCALE_PREFIX not in keys_to_skip_loading
+                ):
+                    # Only an unscaled donor on the loaded branch(es) needs fresh gains and optimizer slots.
+                    # A partial checkpoint must reach the planner's validation rather than be skipped.
+                    keys_to_skip_loading.append(TEXT_VALUE_SCALE_PREFIX)
+                if self.config_checkpoint.load_ema_to_reg:
+                    # Refuse an EMA read that would leave every regular weight at an initial value
+                    # (checkpoint without EMA, or every net_ema.* skipped), on both routes.
+                    _check_ema_read_sources(
+                        _state_dict,
+                        model_metadata,
+                        keys_to_skip_loading,
+                        cur_key_ckpt_full_path,
+                        require_every_source=False,
+                    )
+                _validate_kv_init(_state_dict, model_metadata, delta_init, model, keys_to_skip_loading)
+                # Warm-starting a model whose gen-tower attention has more KV heads than the
+                # checkpoint's (e.g. GQA -> MHA): load the old shapes, expand them below.
+                kv_n_rep_by_fqn = _swap_in_checkpoint_kv_head_shapes(_state_dict, model_metadata, keys_to_skip_loading)
+                delta_targets = _pop_new_kv_deltas(
+                    _state_dict,
+                    model_metadata,
+                    kv_n_rep_by_fqn,
+                    delta_init,
+                    find_gen_attention_head_dim(model) if delta_init is not None else None,
+                    keys_to_skip_loading,
+                )
+                if read_ema_into_reg:
+                    # The direct route also needs every non-skipped source that DCP will actually
+                    # read: a net.* weight it does not read is never reported missing below, because
+                    # its key is renamed back first. Run after _pop_new_kv_deltas so conversion-
+                    # initialized K/V factors are already removed from _state_dict.
+                    _check_ema_read_sources(
+                        _state_dict,
+                        model_metadata,
+                        keys_to_skip_loading,
+                        cur_key_ckpt_full_path,
+                        require_every_source=True,
+                    )
+                if omitted_key_filter:
+                    # Filtered adapter training/resume omits every frozen key outside omitted_key_filter from the
+                    # job's own saves. Even when strict_resume=False, require the locked base checkpoint to supply
+                    # every such frozen key (after EMA remapping and K/V conversion planning).
+                    copy_ema_to_reg = (
+                        self.config_checkpoint.load_ema_to_reg and source.warm_start and not read_ema_into_reg
+                    )
+                    missing_frozen: list[str] = []
+                    skipped_frozen: list[str] = []
+                    for read_key in _state_dict:
+                        dest_key = (
+                            _to_reg_key(read_key)
+                            if read_ema_into_reg and read_key.startswith(_EMA_PREFIX)
+                            else read_key
+                        )
+                        if any(substr in dest_key for substr in omitted_key_filter):
+                            continue
+                        effective_source_key = (
+                            _to_ema_key(read_key) if copy_ema_to_reg and read_key.startswith(_REG_PREFIX) else read_key
+                        )
+                        if any(skip in effective_source_key for skip in keys_to_skip_loading):
+                            skipped_frozen.append(
+                                f"{dest_key} (source key {effective_source_key})"
+                                if effective_source_key != dest_key
+                                else dest_key
+                            )
+                            continue
+                        if effective_source_key not in model_metadata.state_dict_metadata:
+                            missing_frozen.append(
+                                f"{dest_key} (source key {effective_source_key})"
+                                if effective_source_key != dest_key
+                                else dest_key
+                            )
+                    if skipped_frozen:
+                        skipped_frozen.sort()
+                        raise ValueError(
+                            f"checkpoint.keys_to_skip_loading={keys_to_skip_loading!r} skips the effective base source "
+                            f"of {len(skipped_frozen)} frozen key(s) omitted by model_save_key_filter="
+                            f"{omitted_key_filter!r} (e.g. {skipped_frozen[:5]})."
+                        )
+                    if missing_frozen:
+                        missing_frozen.sort()
+                        raise ValueError(
+                            f"Base checkpoint {cur_key_ckpt_full_path} is missing {len(missing_frozen)} frozen model "
+                            f"key(s) omitted by checkpoint.model_save_key_filter={omitted_key_filter!r} "
+                            f"(e.g. {missing_frozen[:5]}). Filtered training and resume require the locked base to "
+                            "supply every frozen key omitted from filtered saves, even when strict_resume=False."
+                        )
+                elif not key_filter and getattr(load_planner, "allow_partial_load", False):
+                    # Full-model permissive warm start (strict_resume=False, no filter): keep ordinary partial
+                    # warm starts allowed, but reject legacy metadata-free adapter-only checkpoints.
+                    _refuse_legacy_adapter_only_checkpoint(
+                        model, model_metadata.state_dict_metadata.keys(), cur_key_ckpt_full_path
+                    )
+        except (Exception, dcp.CheckpointException) as exc:
+            if not coord_filtered:
+                raise
+            preflight_error = exc
+        if coord_filtered:
+            self._raise_if_any_rank_failed(preflight_error, "frozen base model metadata preflight")
+
+        with _checkpoint_precision_kv_conversion(
+            _state_dict,
+            delta_targets,
+            model_metadata,
+            delta_init,
+            keys_to_skip_loading,
+        ):
+            read_error: BaseException | None = None
+            try:
+                load_dcp_state_dict(
+                    _state_dict,
+                    storage_reader=storage_reader,
+                    planner=load_planner,
+                    no_dist=True,
+                    dedup=self.config_checkpoint.dcp_load_dedup,
+                )
+            except (Exception, dcp.CheckpointException) as exc:
+                if not coord_filtered or self.config_checkpoint.dcp_load_dedup:
+                    raise
+                read_error = exc
+            if coord_filtered and not self.config_checkpoint.dcp_load_dedup:
+                self._raise_if_any_rank_failed(read_error, "frozen base model read")
+            _initialize_loaded_kv_deltas(
+                _state_dict,
+                delta_targets,
+                find_gen_attention_head_dim(model) if delta_targets else None,
+                delta_init,
+                keys_to_skip_loading,
+            )
+        _expand_loaded_kv_heads(_state_dict, kv_n_rep_by_fqn, model)
+        if read_ema_into_reg:
+            _state_dict = _reg_keys_from_ema_read(_state_dict)
+        elif self.config_checkpoint.load_ema_to_reg and source.warm_start:
+            # The model has both net.* and net_ema.* submodules, so _state_dict
+            # contains both sets of keys after dcp.load(). Copy EMA weights into
+            # regular model weights so we can warm-start from EMA (and reset EMA
+            # when load_training_state=False).
+            #
+            # This must only run on warm start. During regular auto-resume
+            # (warm_start=False) the full training state is always reloaded, so
+            # copying EMA->reg here would silently overwrite the resumed regular
+            # weights with the (lagging) EMA snapshot on every restart while the
+            # optimizer state still tracks the pre-copy trajectory -- corrupting
+            # training in a way that depends on how often the job is preempted.
+            _copy_ema_weights_to_reg(_state_dict)
+
+        results = _model_wrapper.load_state_dict(_state_dict)
+        missing_keys = list(results.missing_keys)
+        if key_filter:
+            # A partial load reports every model key outside the filter as missing; only filtered keys count.
+            missing_keys = [k for k in missing_keys if any(s in k for s in key_filter)]
+        if len(missing_keys) > 0:
+            raise ValueError(f"Missing keys (not found in checkpoint): {missing_keys}")
+        if len(results.unexpected_keys) > 0:
+            raise ValueError(f"Unexpected keys (found in checkpoint but not in model): {results.unexpected_keys}")
+        if source.warm_start:
+            self._last_warm_start_kv_conversion = {
+                "kv_init": dict(delta_init) if isinstance(delta_init, Mapping) else delta_init,
+                "expanded_kv_heads": bool(kv_n_rep_by_fqn),
+                "initialized_kv_deltas": bool(delta_targets),
+            }
+
     @timer("checkpoint loading")
     def load(
         self,
@@ -2340,6 +3282,11 @@ class DistributedCheckpointer(AbstractCheckpointer):
             self.callbacks.on_load_checkpoint_start(model)
 
         resume_keys, source = self.keys_to_resume_during_load()
+        # A model that preflighted weights before materialization can bind that
+        # decision to the actual selection and recheck it after all reads.
+        guard = getattr(model, "checkpoint_load_guard", None)
+        if guard is not None:
+            guard.validate_load(self, source, resume_keys, model, optimizer)
         # Opt-in overlap restores the real resume position and sampler cursor
         # before starting workers. Never infer an iteration from a checkpoint path.
         resume_keys = sorted(
@@ -2358,6 +3305,9 @@ class DistributedCheckpointer(AbstractCheckpointer):
         if source is not None:
             self._check_checkpoint_exists(source)
 
+            # The model is loaded before optim. Keep donor-only exclusions in sync across
+            # both components without mutating the job config or changing same-job resumes.
+            keys_to_skip_loading = self._keys_to_skip_for_source(source)
             for key in resume_keys:
                 if key not in {"trainer", "dataloader"} and data_startup_pending is not None:
                     log.info(f"Checkpoint data state restored at iteration {iteration}; starting batch prefetch.")
@@ -2370,10 +3320,6 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
                 storage_reader = self.get_storage_reader(cur_key_ckpt_full_path, source)
                 strict_resume = self.config_checkpoint.strict_resume
-
-                # Note that we only allow skipping loading of keys during warm start. If the checkpoint is
-                # the latest checkpoint of the same model, then we don't need to skip any keys.
-                keys_to_skip_loading = self.config_checkpoint.keys_to_skip_loading if source.warm_start else []
 
                 # Dedup-load context: when enabled, replicated state is read by a single rank and
                 # broadcast over the device mesh instead of being read redundantly by every rank. The
@@ -2393,110 +3339,311 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     load_planner = SafeLoadPlanner(allow_partial_load=not strict_resume)
 
                 if key == "model":
-                    log.info("- Loading the model...")
-                    _model_wrapper = ModelWrapper(model)
-                    _state_dict = _model_wrapper.state_dict()
-                    # EMA weights requested for a model built without the EMA module (ema.enabled=False,
-                    # e.g. a sample-only / evaluation read): read the checkpoint's net_ema.* straight into
-                    # the regular parameters instead of building an fp32 EMA copy just to copy from it.
-                    # Warm start only, for the same reason as the EMA->reg copy below.
-                    read_ema_into_reg = (
-                        self.config_checkpoint.load_ema_to_reg
-                        and source.warm_start
-                        and not any(k.startswith(_EMA_PREFIX) for k in _state_dict)
-                    )
-                    # Reuse metadata across warm-start pre-load checks; S3 reads download and deserialize it.
-                    # Keep same-job resumes (warm_start=False) free of pre-reads outside load_dcp_state_dict
-                    # so rank-local metadata read errors stay inside its rank-wide failure exchange.
-                    model_metadata = storage_reader.read_metadata() if source.warm_start else None
-                    delta_init = self.config_checkpoint.kv_init if source.warm_start else None
-                    kv_n_rep_by_fqn: dict[str, int] = {}
-                    delta_targets: dict[str, torch.Tensor] = {}
-                    if model_metadata is not None:
-                        if read_ema_into_reg:
-                            log.info("load_ema_to_reg: model has no net_ema; reading net_ema.* into net.* directly.")
-                            _state_dict = _ema_read_targets(_state_dict)
-                        if self.config_checkpoint.load_ema_to_reg:
-                            # Refuse an EMA read that would leave every regular weight at an initial value
-                            # (checkpoint without EMA, or every net_ema.* skipped), on both routes.
-                            _check_ema_read_sources(
-                                _state_dict,
-                                model_metadata,
+                    model_key_filter = self._model_save_key_filter()
+                    if source.warm_start:
+                        self._refuse_filtered_warm_start_source(source)
+                        base_fingerprint_before: str | None = None
+                        base_fs_stamp_before: tuple[Any, ...] | None = None
+                        if model_key_filter:
+                            model_keys_preview = list(ModelWrapper(model).state_dict().keys())
+                            has_ema_module = any(k.startswith(_EMA_PREFIX) for k in model_keys_preview)
+                            _validate_skip_keys_covered_by_filter(
+                                model_keys_preview,
                                 keys_to_skip_loading,
-                                cur_key_ckpt_full_path,
-                                require_every_source=False,
+                                model_key_filter,
+                                read_ema_into_reg=(self.config_checkpoint.load_ema_to_reg and not has_ema_module),
+                                copy_ema_to_reg=(self.config_checkpoint.load_ema_to_reg and has_ema_module),
                             )
-                        _validate_kv_init(_state_dict, model_metadata, delta_init, model, keys_to_skip_loading)
-                        # Warm-starting a model whose gen-tower attention has more KV heads than the
-                        # checkpoint's (e.g. GQA -> MHA): load the old shapes, expand them below.
-                        kv_n_rep_by_fqn = _swap_in_checkpoint_kv_head_shapes(
-                            _state_dict, model_metadata, keys_to_skip_loading
-                        )
-                        delta_targets = _pop_new_kv_deltas(
-                            _state_dict,
-                            model_metadata,
-                            kv_n_rep_by_fqn,
-                            delta_init,
-                            find_gen_attention_head_dim(model) if delta_init is not None else None,
-                            keys_to_skip_loading,
-                        )
-                        if read_ema_into_reg:
-                            # The direct route also needs every non-skipped source that DCP will actually
-                            # read: a net.* weight it does not read is never reported missing below, because
-                            # its key is renamed back first. Run after _pop_new_kv_deltas so conversion-
-                            # initialized K/V factors are already removed from _state_dict.
-                            _check_ema_read_sources(
-                                _state_dict,
-                                model_metadata,
-                                keys_to_skip_loading,
-                                cur_key_ckpt_full_path,
-                                require_every_source=True,
-                            )
-                    with _checkpoint_precision_kv_conversion(
-                        _state_dict,
-                        delta_targets,
-                        model_metadata,
-                        delta_init,
-                        keys_to_skip_loading,
-                    ):
-                        load_dcp_state_dict(
-                            _state_dict,
-                            storage_reader=storage_reader,
-                            planner=load_planner,
-                            no_dist=True,
-                            dedup=self.config_checkpoint.dcp_load_dedup,
-                        )
-                        _initialize_loaded_kv_deltas(
-                            _state_dict,
-                            delta_targets,
-                            find_gen_attention_head_dim(model) if delta_targets else None,
-                            delta_init,
-                            keys_to_skip_loading,
-                        )
-                    _expand_loaded_kv_heads(_state_dict, kv_n_rep_by_fqn, model)
-                    if read_ema_into_reg:
-                        _state_dict = _reg_keys_from_ema_read(_state_dict)
-                    elif self.config_checkpoint.load_ema_to_reg and source.warm_start:
-                        # The model has both net.* and net_ema.* submodules, so _state_dict
-                        # contains both sets of keys after dcp.load(). Copy EMA weights into
-                        # regular model weights so we can warm-start from EMA (and reset EMA
-                        # when load_training_state=False).
-                        #
-                        # This must only run on warm start. During regular auto-resume
-                        # (warm_start=False) the full training state is always reloaded, so
-                        # copying EMA->reg here would silently overwrite the resumed regular
-                        # weights with the (lagging) EMA snapshot on every restart while the
-                        # optimizer state still tracks the pre-copy trajectory -- corrupting
-                        # training in a way that depends on how often the job is preempted.
-                        _copy_ema_weights_to_reg(_state_dict)
 
-                    results = _model_wrapper.load_state_dict(_state_dict)
-                    if len(results.missing_keys) > 0:
-                        raise ValueError(f"Missing keys (not found in checkpoint): {results.missing_keys}")
-                    if len(results.unexpected_keys) > 0:
-                        raise ValueError(
-                            f"Unexpected keys (found in checkpoint but not in model): {results.unexpected_keys}"
+                            def _check_and_fingerprint_warm_start_base() -> tuple[str, tuple[Any, ...] | None]:
+                                assert_dcp_checkpoint_not_in_flight(source.path, backend_key=source.backend_key)
+                                return (
+                                    compute_dcp_checkpoint_fingerprint(
+                                        source.path, backend_key=source.backend_key, model_dir=cur_key_ckpt_full_path
+                                    ),
+                                    _local_dcp_fs_stamp(source.path, model_dir=cur_key_ckpt_full_path),
+                                )
+
+                            base_fingerprint_before, base_fs_stamp_before = self._run_rank0_and_broadcast(
+                                _check_and_fingerprint_warm_start_base
+                            )
+                        self._load_model_component(
+                            model,
+                            source,
+                            cur_key_ckpt_full_path,
+                            storage_reader,
+                            load_planner,
+                            keys_to_skip_loading,
+                            global_rank,
+                            omitted_key_filter=model_key_filter or None,
                         )
+                        if model_key_filter:
+                            if dist.is_initialized():
+                                dist.barrier()
+
+                            def _confirm_warm_start_base_unchanged() -> str:
+                                assert_dcp_checkpoint_not_in_flight(source.path, backend_key=source.backend_key)
+                                after_fp = compute_dcp_checkpoint_fingerprint(
+                                    source.path, backend_key=source.backend_key, model_dir=cur_key_ckpt_full_path
+                                )
+                                after_stamp = _local_dcp_fs_stamp(source.path, model_dir=cur_key_ckpt_full_path)
+                                if after_fp != base_fingerprint_before or after_stamp != base_fs_stamp_before:
+                                    raise RuntimeError(
+                                        f"Frozen base checkpoint {source.path!r} changed during load "
+                                        f"(before={base_fingerprint_before!r}, after={after_fp!r})."
+                                    )
+                                return after_fp
+
+                            confirmed_fp = self._run_rank0_and_broadcast(_confirm_warm_start_base_unchanged)
+                            self._locked_base_checkpoint_path = _canonicalize_locked_base_path(source.path)
+                            self._locked_base_checkpoint_fingerprint = confirmed_fp
+                            self._locked_base_kv_conversion = self._last_warm_start_kv_conversion
+                    else:
+
+                        def _preflight_same_job_resume() -> tuple[dict[str, Any] | None, list[str] | None, str | None]:
+                            m = self._read_source_completion_marker(source)
+                            raw_f = m.get("model_save_key_filter") if m is not None else None
+                            m_filter = _validate_model_save_key_filter(raw_f)
+                            keys: list[str] | None = None
+                            if not m_filter and (model_key_filter or not strict_resume):
+                                keys = list(storage_reader.read_metadata().state_dict_metadata.keys())
+                            fallback_base: str | None = None
+                            if (m_filter or model_key_filter) and (m is None or "base_checkpoint_path" not in m):
+                                if self.load_path:
+                                    fallback_base = self._resolve_warm_start_path()
+                            return m, keys, fallback_base
+
+                        marker, legacy_ckpt_model_keys, resolved_fallback_base = self._run_rank0_and_broadcast(
+                            _preflight_same_job_resume
+                        )
+                        raw_marker_filter = marker.get("model_save_key_filter") if marker is not None else None
+                        marker_filter = _validate_model_save_key_filter(raw_marker_filter)
+
+                        def _resolve_and_validate_marker_base() -> str:
+                            if not self.load_path:
+                                raise ValueError("checkpoint.model_save_key_filter requires checkpoint.load_path.")
+                            if marker is not None and "base_load_ema_to_reg" in marker:
+                                recorded_base_ema = marker["base_load_ema_to_reg"]
+                                if not isinstance(recorded_base_ema, bool):
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} has malformed base_load_ema_to_reg="
+                                        f"{recorded_base_ema!r}."
+                                    )
+                                if recorded_base_ema != bool(self.config_checkpoint.load_ema_to_reg):
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} was saved with "
+                                        f"base_load_ema_to_reg={recorded_base_ema}, but current config has "
+                                        f"load_ema_to_reg={bool(self.config_checkpoint.load_ema_to_reg)}."
+                                    )
+                            if marker is not None and "base_kv_conversion" in marker:
+                                recorded_kv = marker["base_kv_conversion"]
+                                if not isinstance(recorded_kv, dict):
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} has malformed base_kv_conversion={recorded_kv!r}."
+                                    )
+                                current_kv_init = (
+                                    dict(self.config_checkpoint.kv_init)
+                                    if isinstance(self.config_checkpoint.kv_init, Mapping)
+                                    else self.config_checkpoint.kv_init
+                                )
+                                if recorded_kv.get("kv_init") != current_kv_init:
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} was saved with kv_init={recorded_kv.get('kv_init')!r}, "
+                                        f"but current config has checkpoint.kv_init={current_kv_init!r}."
+                                    )
+                            if marker is not None and "base_checkpoint_path" in marker:
+                                marker_base = marker["base_checkpoint_path"]
+                                if not isinstance(marker_base, str) or not marker_base.strip():
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} has malformed base_checkpoint_path={marker_base!r}."
+                                    )
+                                load_bucket = (
+                                    self.config_checkpoint.load_from_object_store.bucket
+                                    if self.load_s3_backend_key
+                                    else None
+                                )
+                                if not _base_path_matches_configured_load_path(
+                                    marker_base, str(self.load_path), load_bucket
+                                ):
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} locks base_checkpoint_path={marker_base!r}, "
+                                        f"which does not match configured checkpoint.load_path={self.load_path!r}."
+                                    )
+                                # Use the locked base iteration directly without re-reading base latest_checkpoint.txt.
+                                return _canonicalize_locked_base_path(marker_base)
+                            if resolved_fallback_base is None:
+                                raise ValueError("checkpoint.model_save_key_filter requires checkpoint.load_path.")
+                            return resolved_fallback_base
+
+                        resolved_base_for_resume: str | None = None
+                        if marker_filter:
+                            # The checkpoint's completion marker records the filter it was saved with.
+                            # Reject filter deletion or mismatch even when strict_resume=False so a filtered
+                            # checkpoint can never be silently loaded as a full model with uninitialized base weights.
+                            if not model_key_filter or sorted(model_key_filter) != sorted(marker_filter):
+                                raise ValueError(
+                                    f"Checkpoint {source.path} was saved with model_save_key_filter={marker_filter!r}, "
+                                    f"but current config has model_save_key_filter={model_key_filter!r}."
+                                )
+                            resolved_base_for_resume = _resolve_and_validate_marker_base()
+                        elif model_key_filter:
+                            # The config sets a filter, but the completion marker records none.
+                            # Inspect the model DCP metadata keys to distinguish a full checkpoint (reject) from
+                            # a checkpoint that holds only filtered keys although its marker does not record a
+                            # filter (warn, then the next save records the filter and the base).
+                            ckpt_model_keys = legacy_ckpt_model_keys or []
+                            non_filtered = [
+                                k for k in ckpt_model_keys if not any(substr in k for substr in model_key_filter)
+                            ]
+                            if non_filtered:
+                                raise ValueError(
+                                    f"Checkpoint {source.path} contains {len(non_filtered)} non-filtered model keys "
+                                    f"(e.g. {sorted(non_filtered)[:5]}), so enabling "
+                                    f"checkpoint.model_save_key_filter={model_key_filter!r} mid-run would discard "
+                                    "those trained weights and revert them to load_path."
+                                )
+                            log.warning(
+                                f"Resuming filtered checkpoint {source.path} without model_save_key_filter marker "
+                                "metadata; restoring base from checkpoint.load_path and locking it on the next save."
+                            )
+                            resolved_base_for_resume = _resolve_and_validate_marker_base()
+                        elif not strict_resume and legacy_ckpt_model_keys is not None:
+                            # Dropping model_save_key_filter on a legacy metadata-free adapter-only checkpoint
+                            # with strict_resume=False must not silently leave frozen weights at initial values.
+                            _refuse_legacy_adapter_only_checkpoint(
+                                model, legacy_ckpt_model_keys, cur_key_ckpt_full_path
+                            )
+
+                        if resolved_base_for_resume is not None:
+                            net_module = getattr(model, "net", model)
+                            if (marker is not None and "lora_metadata" in marker) or (
+                                extract_lora_metadata(net_module) is not None
+                            ):
+                                from cosmos_framework.checkpoint.lora_overlay import (
+                                    validate_overlay_lora_metadata,
+                                )
+
+                                validate_overlay_lora_metadata(net_module, marker, checkpoint_path=source.path)
+                            base_source = self._warm_start_load_source(resolved_base_for_resume)
+                            base_keys_to_skip = self._keys_to_skip_for_source(base_source)
+                            model_keys_preview = list(ModelWrapper(model).state_dict().keys())
+                            has_ema_module = any(k.startswith(_EMA_PREFIX) for k in model_keys_preview)
+                            _validate_skip_keys_covered_by_filter(
+                                model_keys_preview,
+                                base_keys_to_skip,
+                                model_key_filter,
+                                read_ema_into_reg=(self.config_checkpoint.load_ema_to_reg and not has_ema_module),
+                                copy_ema_to_reg=(self.config_checkpoint.load_ema_to_reg and has_ema_module),
+                            )
+                            self._refuse_filtered_warm_start_source(base_source)
+                            base_path = os.path.join(base_source.path, "model")
+
+                            def _check_and_fingerprint_resume_base() -> tuple[str, tuple[Any, ...] | None]:
+                                assert_dcp_checkpoint_not_in_flight(
+                                    base_source.path, backend_key=base_source.backend_key
+                                )
+                                return (
+                                    compute_dcp_checkpoint_fingerprint(
+                                        base_source.path, backend_key=base_source.backend_key, model_dir=base_path
+                                    ),
+                                    _local_dcp_fs_stamp(base_source.path, model_dir=base_path),
+                                )
+
+                            live_base_fp, live_base_stamp = self._run_rank0_and_broadcast(
+                                _check_and_fingerprint_resume_base
+                            )
+                            if marker is not None and "base_checkpoint_fingerprint" in marker:
+                                recorded_base_fp = marker["base_checkpoint_fingerprint"]
+                                if not isinstance(recorded_base_fp, str) or not recorded_base_fp.strip():
+                                    raise ValueError(
+                                        f"Checkpoint {source.path} has malformed base_checkpoint_fingerprint="
+                                        f"{recorded_base_fp!r}."
+                                    )
+                                if live_base_fp != recorded_base_fp:
+                                    raise ValueError(
+                                        f"Frozen base checkpoint at {base_source.path!r} changed since filtered "
+                                        f"checkpoint {source.path!r} was saved: recorded "
+                                        f"base_checkpoint_fingerprint={recorded_base_fp!r}, current={live_base_fp!r}."
+                                    )
+
+                            log.critical(f"Restoring the frozen base from {base_source} before the saved keys")
+                            self._load_model_component(
+                                model,
+                                base_source,
+                                base_path,
+                                self.get_storage_reader(base_path, base_source),
+                                CustomLoadPlanner(
+                                    allow_partial_load=not strict_resume,
+                                    keys_to_skip_loading=base_keys_to_skip,
+                                    dedup=self.config_checkpoint.dcp_load_dedup,
+                                    global_rank=global_rank,
+                                ),
+                                base_keys_to_skip,
+                                global_rank,
+                                omitted_key_filter=model_key_filter,
+                            )
+                            if marker is not None and "base_kv_conversion" in marker:
+                                recorded_kv = marker["base_kv_conversion"]
+                                replayed_kv = self._last_warm_start_kv_conversion or {}
+                                for kv_field in ("kv_init", "expanded_kv_heads", "initialized_kv_deltas"):
+                                    if kv_field in recorded_kv and recorded_kv[kv_field] != replayed_kv.get(kv_field):
+                                        raise ValueError(
+                                            f"Checkpoint {source.path} recorded base_kv_conversion.{kv_field}="
+                                            f"{recorded_kv[kv_field]!r}, but base replay produced "
+                                            f"{replayed_kv.get(kv_field)!r}."
+                                        )
+                            if dist.is_initialized():
+                                dist.barrier()
+
+                            def _confirm_resume_base_unchanged() -> str:
+                                assert_dcp_checkpoint_not_in_flight(
+                                    base_source.path, backend_key=base_source.backend_key
+                                )
+                                after_fp = compute_dcp_checkpoint_fingerprint(
+                                    base_source.path, backend_key=base_source.backend_key, model_dir=base_path
+                                )
+                                after_stamp = _local_dcp_fs_stamp(base_source.path, model_dir=base_path)
+                                if after_fp != live_base_fp or after_stamp != live_base_stamp:
+                                    raise RuntimeError(
+                                        f"Frozen base checkpoint {base_source.path!r} changed during resume load "
+                                        f"(before={live_base_fp!r}, after={after_fp!r})."
+                                    )
+                                return after_fp
+
+                            confirmed_resume_fp = self._run_rank0_and_broadcast(_confirm_resume_base_unchanged)
+                            self._locked_base_checkpoint_path = _canonicalize_locked_base_path(resolved_base_for_resume)
+                            self._locked_base_checkpoint_fingerprint = confirmed_resume_fp
+                            self._locked_base_kv_conversion = self._last_warm_start_kv_conversion
+                            if dist.is_initialized():
+                                dist.barrier()
+                            filtered_load_planner = CustomLoadPlanner(
+                                allow_partial_load=False,
+                                keys_to_skip_loading=[],
+                                dedup=self.config_checkpoint.dcp_load_dedup,
+                                global_rank=global_rank,
+                                require_kv_deltas=True,
+                            )
+                            self._load_model_component(
+                                model,
+                                source,
+                                cur_key_ckpt_full_path,
+                                storage_reader,
+                                filtered_load_planner,
+                                [],
+                                global_rank,
+                                key_filter=model_key_filter,
+                            )
+                        else:
+                            self._load_model_component(
+                                model,
+                                source,
+                                cur_key_ckpt_full_path,
+                                storage_reader,
+                                load_planner,
+                                keys_to_skip_loading,
+                                global_rank,
+                                key_filter=None,
+                            )
 
                 elif key == "optim":
                     log.info("- Loading the optimizer...")
@@ -2597,6 +3744,8 @@ class DistributedCheckpointer(AbstractCheckpointer):
                 else:
                     raise ValueError(f"Invalid key: {key}. not support to resume.")
 
+            if guard is not None:
+                guard.check_version()
             if self.callbacks is not None and resume_keys:
                 # Restore callback-owned trainer state only when the trainer component was resumed.
                 self.callbacks.on_load_checkpoint(model, state_dict=loaded_trainer_state)
@@ -2652,14 +3801,37 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
     def _enqueue_save(self, staged: Any, checkpoint_file: str) -> None:
         """Hand a staged save to the background writer: the trainer's bare tuple, or a :class:`ComponentSaveJob` when
-        :meth:`save_components` set the iteration and latest-pointer hints for this save."""
+        :meth:`save_components` set the iteration and latest-pointer hints for this save, or when a filtered save
+        attached completion metadata (``model_save_key_filter``) that the bare tuple cannot carry."""
         hints = getattr(self, "_component_save_hints", None)
-        if hints is None:
+        completion_metadata = getattr(self, "_pending_completion_metadata", None)
+        if hints is None and completion_metadata is None:
             self.mp_queue_send.put_nowait((staged, checkpoint_file))
+            return
+        if hints is None:
+            staged_state = staged.state if isinstance(staged, SSDSnapshot) else staged
+            iteration = staged_state["trainer"][0]["iteration"]
+            self.mp_queue_send.put_nowait(
+                ComponentSaveJob(
+                    staged,
+                    checkpoint_file,
+                    iteration,
+                    update_latest=True,
+                    pickled_keys=("dataloader",),
+                    completion_metadata=completion_metadata,
+                )
+            )
             return
         iteration, update_latest, pickled_keys = hints
         self.mp_queue_send.put_nowait(
-            ComponentSaveJob(staged, checkpoint_file, iteration, update_latest, tuple(pickled_keys))
+            ComponentSaveJob(
+                staged,
+                checkpoint_file,
+                iteration,
+                update_latest,
+                tuple(pickled_keys),
+                completion_metadata=completion_metadata,
+            )
         )
 
     def _checkpoint_async_with_pinned_memory(
@@ -2879,11 +4051,13 @@ class DistributedCheckpointer(AbstractCheckpointer):
         return path if easy_io.exists(path, backend_key=source.backend_key) else None
 
     @staticmethod
-    def _raise_if_any_rank_failed(error: Exception | None, context: str) -> None:
+    def _raise_if_any_rank_failed(error: BaseException | None, context: str) -> None:
         """Agree across ranks on a rank-local outcome; raise on every rank when any rank failed.
 
         Mirrors the SSD staging check: the flag travels on the process group's device (a NCCL group needs a CUDA
-        tensor), and a single process just re-raises its own error.
+        tensor, while a Gloo group -- including the spawned background save process -- keeps the flag on CPU so it
+        does not initialize a CUDA context on a GPU already filled by training), and a single process just re-raises
+        its own error.
         """
         if dist.is_initialized():
             device = torch.cuda.current_device() if dist.get_backend() == dist.Backend.NCCL else "cpu"
@@ -2944,6 +4118,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         *,
         update_latest: bool = True,
         pickled_keys: Collection[str] = ("dataloader",),
+        completion_metadata: dict[str, Any] | None = None,
     ) -> None:
         """Write every component of one save, then commit it: completion marker, saving marker removed, and -- unless
         the caller keeps the pointer to itself (``update_latest=False``, a component-level save whose own transaction
@@ -2983,9 +4158,10 @@ class DistributedCheckpointer(AbstractCheckpointer):
             # from one that was killed part-way (see _checkpoint_problem).
             components = sorted(key for key in to_save_dict if key not in pickled_keys)
             world_size = dist.get_world_size() if dist.is_initialized() else 1
-            self._write_checkpoint_marker(
-                checkpoint_file, COMPLETION_MARKER, {"components": components, "world_size": world_size}
-            )
+            marker_content: dict[str, Any] = {"components": components, "world_size": world_size}
+            if completion_metadata:
+                marker_content.update(completion_metadata)
+            self._write_checkpoint_marker(checkpoint_file, COMPLETION_MARKER, marker_content)
             self._remove_checkpoint_marker(checkpoint_file, SAVING_MARKER)
             if update_latest:
                 log.info(f"Saving last checkpoint file {checkpoint_file}")
@@ -3003,6 +4179,10 @@ class DistributedCheckpointer(AbstractCheckpointer):
         epoch: int | None = None,
     ) -> None:
         """Save network weights, optimizer parameters, scheduler parameters to a checkpoint.
+
+        With ``checkpoint.model_save_key_filter`` set, only the model keys containing one of its substrings are
+        written, and the completion marker records the filter, the base checkpoint the run started from and
+        the LoRA adapter metadata (see the module docstring).
 
         Args:
             model (ModelStatePort): The PyTorch model.
@@ -3025,8 +4205,38 @@ class DistributedCheckpointer(AbstractCheckpointer):
         # Use rank-specific key for RNG state to ensure each rank saves its own state
         rng_key = f"rng_state_{dist.get_rank()}"
 
+        model_state = ModelWrapper(model).state_dict()
+        model_key_filter = self._model_save_key_filter()
+        completion_metadata: dict[str, Any] | None = None
+        if model_key_filter:
+            # Adapter training over a frozen base: verify every trainable parameter is covered before filtering,
+            # persist only the selected keys, and lock the resolved base path + LoRA metadata in the marker.
+            if not self._validated_trainable_filter_coverage:
+                _validate_trainable_keys_covered(model, model_state, model_key_filter)
+                self._validated_trainable_filter_coverage = True
+            filtered_model_state = _filter_state_dict_keys(model_state, model_key_filter)
+            _validate_filtered_kv_factor_pairs(model_state.keys(), filtered_model_state.keys())
+            model_state = filtered_model_state
+            if self._locked_base_checkpoint_path is None:
+                raise RuntimeError(
+                    "checkpoint.model_save_key_filter requires load() to restore the frozen base model "
+                    "from checkpoint.load_path before saving."
+                )
+            completion_metadata = {
+                "model_save_key_filter": list(model_key_filter),
+                "base_checkpoint_path": self._locked_base_checkpoint_path,
+                "base_load_ema_to_reg": bool(self.config_checkpoint.load_ema_to_reg),
+            }
+            if self._locked_base_checkpoint_fingerprint is not None:
+                completion_metadata["base_checkpoint_fingerprint"] = self._locked_base_checkpoint_fingerprint
+            if self._locked_base_kv_conversion is not None:
+                completion_metadata["base_kv_conversion"] = dict(self._locked_base_kv_conversion)
+            lora_metadata = extract_lora_metadata(getattr(model, "net", model))
+            if lora_metadata is not None:
+                completion_metadata["lora_metadata"] = lora_metadata
+
         to_save_dict = {
-            "model": ModelWrapper(model).state_dict(),
+            "model": model_state,
             "optim": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "trainer": {
@@ -3055,10 +4265,19 @@ class DistributedCheckpointer(AbstractCheckpointer):
                 self._mark_save_started(checkpoint_file, sorted([*to_save_dict, "dataloader"]))
                 dataloader_state, dataloader_save_dir = dataloader_entry
                 self._save_as_pkl(dataloader_state, dataloader_save_dir)
-            self._checkpoint_async(checkpoint_file, to_save_dict)
+            self._pending_completion_metadata = completion_metadata
+            try:
+                self._checkpoint_async(checkpoint_file, to_save_dict)
+            finally:
+                self._pending_completion_metadata = None
         else:
             start_time = time.monotonic()
-            self.save_state_dict_worker(to_save_dict, checkpoint_file)
+            if completion_metadata is None:
+                # An unfiltered save calls the worker exactly as before, so a subclass that overrides
+                # save_state_dict_worker() without the completion_metadata keyword keeps working.
+                self.save_state_dict_worker(to_save_dict, checkpoint_file)
+            else:
+                self.save_state_dict_worker(to_save_dict, checkpoint_file, completion_metadata=completion_metadata)
             elapsed_time = time.monotonic() - start_time
             log.info(f"Checkpoint save completed: Time taken: {elapsed_time:.2f} seconds")
             self.last_saved_checkpoint_name = checkpoint_file
@@ -3088,6 +4307,11 @@ class DistributedCheckpointer(AbstractCheckpointer):
         pickled_components: Collection[str] = ("dataloader",),
     ) -> None:
         """Write named state dicts as the components of one checkpoint directory, synchronously or in the background.
+
+        ``model_save_key_filter`` is **not** applied by ``save_components``: component-level callers (such as
+        posttrain's framework-backed checkpoint store) construct their own component state dicts, so a caller
+        that wants a trainable-only ``model`` component filters it before calling this method (for example
+        with ``StateDictOptions(ignore_frozen_params=True)``).
 
         ``location`` is a complete directory on this checkpointer's save store (local path, or ``s3://`` with
         ``save_to_object_store``), or a name under ``save_dirname``. Each entry of

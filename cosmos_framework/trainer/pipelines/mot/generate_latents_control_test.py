@@ -391,8 +391,9 @@ def test_text_guidance_zero_with_control_cfg_is_refused(tmp_path: Path) -> None:
     executor = _build_executor(tmp_path)
     with pytest.raises(ValueError, match="text guidance scale 0.0"):
         _generate(executor, num_steps=2, guidance=0.0, control=[_control(cg=1.5)])
-    # Refused on the first active step after its conditional forward, before the no-control one (transfer.py:1222).
-    assert _forward_count(executor) == 1
+    # Refused on the first active step before any forward (transfer.py:1222 refused after the conditional one), so
+    # the ranks that share forward collectives agree on the refusal in the step agreement and refuse together.
+    assert _forward_count(executor) == 0
     # Outside the interval the step returns the conditional velocity before the scale is read (transfer.py:1219-1226).
     (latent,) = _generate(executor, num_steps=2, guidance=0.0, control=[_control(cg=1.5, interval=(2000.0, 3000.0))])
     assert tuple(latent.shape) == TARGET_LATENT_SHAPE

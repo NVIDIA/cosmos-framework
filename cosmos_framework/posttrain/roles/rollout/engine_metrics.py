@@ -67,7 +67,8 @@ class EngineMetrics:
         """The controller publishes the accumulated statistics once per training batch."""
 
     def metrics(self) -> dict[str, float]:
-        if not self.generation_s:
+        # A scrape between batches can hold only tokens, preparation or finalization of requests that span it.
+        if self == EngineMetrics():
             return {}
         result = {
             "generate_s": self.generation_s,
@@ -75,10 +76,11 @@ class EngineMetrics:
             "finalize_s": self.finalize_s,
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
-            "output_tokens_per_s": self.output_tokens / self.generation_s,
             "longest_response_tokens": self.longest,
             "preemptions": self.preemptions,
         }
+        if self.generation_s:
+            result["output_tokens_per_s"] = self.output_tokens / self.generation_s
         if self.iterations:
             result.update(
                 running_requests_mean=self.running_sum / self.iterations,

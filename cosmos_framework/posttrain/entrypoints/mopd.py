@@ -349,6 +349,7 @@ def attach_teachers(
     device_groups: list[DeviceGroup],
     *,
     dispatch_profile: str = DISPATCH_PROFILE,
+    storage_env: dict[str, str] | None = None,
 ) -> TeacherPool:
     """Extend the online runner's student topology; teacher WGs never participate in weight sync."""
     from cosmos_framework.posttrain.roles import roles
@@ -370,7 +371,10 @@ def attach_teachers(
         wgs[name] = group
         teachers.append((spec.teacher_id, group))
         actor = ActorGroup(
-            (group,), _teacher_setup(config_path, opts, spec.teacher_id), name, env_vars=attempt_env() or None
+            (group,),
+            _teacher_setup(config_path, opts, spec.teacher_id),
+            name,
+            env_vars={**attempt_env(), **(storage_env or {})} or None,
         )
         if shared:
             actors.append(actor)

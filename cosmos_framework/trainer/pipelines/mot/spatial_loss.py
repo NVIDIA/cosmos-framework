@@ -135,3 +135,40 @@ def build_spatial_loss_components(
         )  # [G,V*LT,LH,LW]
         offset += count
     return result
+
+
+def build_target_spatial_loss_components(
+    latents: list[torch.Tensor] | None,
+    counts: list[int] | None,
+    views: list[int] | None,
+    config: SpatialLossConfig,
+    native_presence: Sequence[torch.Tensor | None] | None,
+) -> list[torch.Tensor | None]:
+    """``config`` components for the final vision item of each sample with presence.
+
+    Unlike ``build_spatial_loss_components``, the items before the target may be any number of
+    references of other sizes (multi-reference generation); they stay unweighted.
+    """
+    if latents is None:
+        raise ValueError("Spatial loss requires vision targets")
+    counts = counts or [1] * len(latents)
+    views = views or [1] * len(latents)
+    if sum(counts) != len(latents) or len(views) != len(latents):
+        raise ValueError("Spatial loss item ownership mismatch")
+    if native_presence is None or len(native_presence) != len(counts):
+        raise ValueError("Spatial loss requires target-aligned dataloader masks")
+    components: list[torch.Tensor | None] = [None] * len(latents)
+    offset = 0
+    for count, sample_presence in zip(counts, native_presence, strict=True):
+        offset += count
+        if sample_presence is None:
+            if not config.allow_unweighted_batches:
+                raise ValueError("Spatial loss requires a mask for every supervised sample")
+            continue
+        if not count:
+            raise ValueError("A spatial presence mask needs a vision target in its sample.")
+        target = offset - 1
+        components[target] = presence_loss_components(
+            sample_presence, views[target], tuple(latents[target].shape[-3:]), config, latents[target].device
+        )  # [G,V*T,H,W]
+    return components

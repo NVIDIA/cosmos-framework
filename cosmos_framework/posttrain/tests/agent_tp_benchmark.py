@@ -96,7 +96,7 @@ def publication_intervals(window: Row, timing: Row | None, *, colocated: bool) -
     phases = window.get("phases_s", {})
     finished = window.get("phase_finished_at", {})
     staged = window.get("precompute_reference", False)
-    if type(staged) is not bool or (staged and not colocated):
+    if type(staged) is not bool:
         raise ValueError(f"v{version}: invalid reference precomputation marker")
     # A cold or restored push has no training step. Older profiles timed a no-op train callback.
     order = ["train"] if timing is not None or "train" in phases else []
@@ -360,7 +360,11 @@ def _arm(root: Path, sharded: bool, warmup: int) -> Row:
                 trained_tokens=_count(record["publication"]["train"]["trained_tokens"], "trained_tokens"),
                 train_s=_seconds(phases["train"], "train"),
                 checkpoint_s=_seconds(phases.get("checkpoint", 0), "checkpoint"),
-                collection_s=sum(_seconds(item["seconds"], "collection") for item in record["collections"]),
+                collection_s=(
+                    _seconds(record["collection_wall_seconds"], "collection_wall_seconds")
+                    if "collection_wall_seconds" in record
+                    else sum(_seconds(item["seconds"], "collection") for item in record["collections"])
+                ),
             )
         if publication_intervals(window, timing, colocated=colocated):
             phases = window["phases_s"]

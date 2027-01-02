@@ -23,6 +23,7 @@ from cosmos_framework.posttrain.config.rl import (
     CURSOR_RESUME_OFF,
     FIXED_NORMALISER_OPTIMIZER_EPS_CEILING,
     RECIPE_GUARD_REFUSAL_SENTENCE,
+    BehaviorCorrectionConfig,
     CheckpointStoreConfig,
     CheckpointUploadConfig,
     DataPoolConfig,
@@ -214,10 +215,12 @@ class TestGRPOConfigValidation:
         assert instantiate(merged).colocated_offload is False
 
     def test_max_weight_staleness_refuses_unsupported_combinations(self) -> None:
+        from cosmos_framework.posttrain.control.loop.queue_policies import AsyncQueueConfig
         from cosmos_framework.posttrain.entrypoints.grpo import _require_disaggregated_overlap
 
+        assert GRPOConfig(max_weight_staleness=8).max_weight_staleness == 8
         with pytest.raises(ValueError, match="max_weight_staleness"):
-            GRPOConfig(max_weight_staleness=5)
+            GRPOConfig(max_weight_staleness=-2)
         with pytest.raises(ValueError, match="max_inflight_groups"):
             GRPOConfig(max_weight_staleness=-1)
         with pytest.raises(ValueError, match="max_inflight_groups"):
@@ -227,6 +230,40 @@ class TestGRPOConfigValidation:
         with pytest.raises(ValueError, match="max_weight_version_span"):
             GRPOConfig(max_weight_staleness=2, max_weight_version_span=1)
         assert GRPOConfig(max_weight_staleness=2, max_weight_version_span=-1).resolved_max_weight_version_span == -1
+        with pytest.raises(ValueError, match="rl.async_queue requires rl.max_weight_staleness != 0"):
+            GRPOConfig(max_weight_staleness=0, async_queue=AsyncQueueConfig(policy="sliding_window"))
+        for raw in ({"min_group_size": 3}, {"group_filter": {"min_group_size": 3}}):
+            with pytest.raises(ValueError, match="min_group_size"):
+                GRPOConfig(max_weight_staleness=2, group_size=4, async_queue=AsyncQueueConfig.from_mapping(raw))
+        with pytest.raises(ValueError, match="Conflicting"):
+            AsyncQueueConfig.from_mapping({"min_group_size": 3, "group_filter": {"min_group_size": 4}})
+        merged = OmegaConf.merge(
+            OmegaConf.structured(GRPOConfig),
+            OmegaConf.from_dotlist(
+                [
+                    "max_weight_staleness=6",
+                    "async_queue.policy=sliding_window",
+                    "async_queue.window=4",
+                    "async_queue.selection=random",
+                    "async_queue.submission_granularity=sample",
+                    "async_queue.unused_group_policy=retry",
+                    "async_queue.group_filter.drop_all_zero=true",
+                    "async_queue.group_filter.drop_all_one=true",
+                    "async_queue.group_filter.min_group_size=4",
+                    "group_size=4",
+                ]
+            ),
+        )
+        resolved_cfg = instantiate(merged)
+        assert resolved_cfg.max_weight_staleness == 6
+        assert resolved_cfg.async_queue.policy == "sliding_window"
+        assert resolved_cfg.async_queue.window == 4
+        assert resolved_cfg.async_queue.selection == "random"
+        assert resolved_cfg.async_queue.submission_granularity == "sample"
+        assert resolved_cfg.async_queue.unused_group_policy == "retry"
+        declared = resolved_cfg.async_queue.to_dict()
+        assert declared["group_filter"] == {"min_group_size": 4, "drop_all_zero": True, "drop_all_one": True}
+        assert AsyncQueueConfig.from_mapping(declared) == resolved_cfg.async_queue
         with pytest.raises(ValueError, match="dynamic sampling"):
             GRPOConfig(max_weight_staleness=1, min_informative_groups=1)
         with pytest.raises(ValueError, match="bulk_store"):
@@ -1601,3 +1638,24 @@ def test_require_full_emergency_plan_refuses_run_for_a_loop_that_always_writes_t
         require_full_emergency_plan(
             SimpleNamespace(emergency_checkpoint_components="run"), algorithm="joint PPO", reason="always full"
         )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_the_behavior_correction_settings_are_checked() -> None:
+    tis = BehaviorCorrectionConfig(mode="tis")
+    assert GRPOConfig(behavior_correction=tis).behavior_correction.mode == "tis"
+    # The TIS ceiling and MIS band follow score_centering's rule: f(1) must stay 1.
+    for bad, match in (
+        ({"mode": "icepop"}, "behavior_correction.mode must be none|tis|mis"),
+        ({"mode": "tis", "tis_clip": 0.5}, "behavior_correction.tis_clip must be >= 1"),
+        ({"mode": "mis", "mis_low": 1.5}, "behavior_correction.mis_low/mis_high"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            BehaviorCorrectionConfig(**bad)
+    for bad, match in (
+        ({"behavior_correction": tis, "use_rollout_logprobs_for_loss": True}, "Pick one"),
+        ({"behavior_correction": tis, "grpo_surrogate": "legacy_pg"}, "behavior_correction.mode='tis'"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            GRPOConfig(**bad)

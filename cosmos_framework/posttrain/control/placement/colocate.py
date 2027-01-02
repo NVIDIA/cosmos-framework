@@ -1344,7 +1344,10 @@ def bind_device_groups(
     *,
     pack_to_native_ipc_capacity: bool = False,
     weight_sync_tp_shards: bool = False,
+    weight_sync_setup_timeout: float | None = None,
+    gpu_domain_scope: str = "policy",
     trainer_dist_backend: str | None = None,
+    parallel_setup: bool = False,
 ) -> None:
     """Bind explicit process groups onto explicit CPU/GPU placement domains.
 
@@ -1359,6 +1362,8 @@ def bind_device_groups(
         raise ValueError("worker_resource cannot be combined with explicit fabric topology placement")
     if any(group.worker_resource for group in groups) and (backend != "ray" or colocate != "pg"):
         raise ValueError("worker_resource requires Ray placement groups")
+    if parallel_setup and (backend != "ray" or any(len(g.actor_groups) != 1 for g in device_groups)):
+        raise ValueError("parallel setup requires independent Ray device groups")
     if type(weight_sync_release_staged) is not bool:
         raise ValueError("weight_sync_release_staged must be a bool")
     if backend not in ("ray", "local"):
@@ -1414,15 +1419,44 @@ def bind_device_groups(
     whole_nodes = any(group.whole_node_gpus is not None for group in resolved_devices)
     if whole_nodes and (backend != "ray" or colocate != "pg"):
         raise ValueError("nodes_per_replica requires Ray placement groups")
+    if gpu_domain_scope not in ("policy", "rollout"):
+        raise ValueError("gpu_domain_scope must be policy or rollout")
+    if gpu_domain_scope == "rollout" and not gpu_node_domains:
+        raise ValueError("Rollout locality requires the allocation's gpu_node_domains")
     topology_shard_degree: int | None = None
+    gpu_devices = [group for group in resolved_devices if group.device == "gpu"]
     if gpu_node_domains:
-        gpu_devices = [group for group in resolved_devices if group.device == "gpu"]
-        if backend != "ray" or colocate != "pg" or len(gpu_devices) != 1:
-            raise ValueError("gpu_node_domains requires Ray PG placement with exactly one shared GPU DeviceGroup")
-        model_meshes = {actor.model_parallelism for actor in gpu_devices[0].actor_groups if actor.model_parallelism}
+        split = len(gpu_devices) == 2 and gpu_domain_scope == "rollout"
+        if backend != "ray" or colocate != "pg" or (len(gpu_devices) != 1 and not split):
+            raise ValueError(
+                "gpu_node_domains requires Ray PG placement with a shared GPU group or a rollout/trainer pair"
+            )
+        if split:
+            # Partition the allocation in domain order, independent of actor launch order.
+            gpu_devices.sort(key=lambda g: g.whole_node_gpus is None)
+            rollout, trainer = gpu_devices
+            if (
+                rollout.whole_node_gpus is None
+                or trainer.whole_node_gpus is not None
+                or len(rollout.actor_groups) != 1
+                or len(trainer.actor_groups) != 1
+                or not any(m.role == "trainer" for m in trainer.actor_groups[0].actor_group.members)
+            ):
+                raise ValueError("Rollout locality requires separate multi-node rollout and policy GPU groups")
+        model_meshes = {actor.model_parallelism for actor in gpu_devices[-1].actor_groups if actor.model_parallelism}
         if len(model_meshes) != 1:
             raise ValueError("gpu_node_domains requires one unambiguous policy model mesh")
         topology_shard_degree = next(iter(model_meshes))[1]
+        if gpu_domain_scope == "rollout":
+            # Only the TP replica is constrained. The policy keeps its full FSDP mesh.
+            tp_widths = {
+                actor.ranks
+                for actor in gpu_devices[0].actor_groups
+                if actor.actor_group.nodes_per_replica and any(m.role == "rollout" for m in actor.actor_group.members)
+            }
+            if len(tp_widths) != 1:
+                raise ValueError("Rollout locality requires one multi-node rollout TP width")
+            topology_shard_degree = tp_widths.pop()
     if backend == "local" and any(device_group.device == "gpu" for device_group in resolved_devices):
         raise ValueError(
             "backend='local' has no Ray GPU placement or CUDA UUID proof; use CPU DeviceGroups for "
@@ -1620,44 +1654,56 @@ def bind_device_groups(
         )
         if not nodes and not gpu_node_domains:
             raise RuntimeError("no Ray nodes with GPUs available")
+        pinned = {}
+        if gpu_node_domains and topology_shard_degree is not None:
+            from cosmos_framework.posttrain.control.placement.topology import wait_for_gpu_topology
+
+            # Validate the entire Ray inventory once, before reserving any placement
+            # groups. The two independent pools must never reuse the same host slice.
+            allocation = wait_for_gpu_topology(
+                ray.nodes,
+                gpu_node_domains,
+                shard_degree=topology_shard_degree,
+                expected_gpus=sum(g.gpu_cells for g in gpu_devices),
+                cpus_per_gpu=max(len(g.actor_groups) for g in gpu_devices),
+                rollout_degree=math.lcm(
+                    *(
+                        actor.ranks // (actor.actor_group.nodes_per_replica or 1)
+                        for actor in gpu_devices[0].actor_groups
+                        if any(member.role == "rollout" for member in actor.actor_group.members)
+                    )
+                ),
+                timeout_s=PLACEMENT_GROUP_READY_TIMEOUT_S,
+            )
+            width = allocation[0].gpus
+            offset = 0
+            for group in gpu_devices:
+                size, remainder = divmod(group.gpu_cells, width)
+                if remainder:
+                    raise ValueError(f"DeviceGroup {group.name!r} must occupy whole nodes for explicit topology")
+                assigned = allocation[offset : offset + size]
+                offset += size
+                for actor in group.actor_groups:
+                    if span := actor.actor_group.nodes_per_replica:
+                        if width * span != actor.ranks:
+                            raise ValueError(f"TP replica needs {actor.ranks} GPUs on {span} whole nodes")
+                        for start in range(0, size, span):
+                            if len({n.domain for n in assigned[start : start + span]}) != 1:
+                                raise ValueError(f"TP replica {start // span} crosses declared fabric domains")
+                pinned[group.name] = assigned
+                logger.info(
+                    "Pinned GPU topology for %s (domain, address, GPUs): %s",
+                    group.name,
+                    [(node.domain, node.address, node.gpus) for node in assigned],
+                )
         for device_group in resolved_devices:
             if device_group.device == "cpu":
                 continue
             eligible_nodes = device_group.eligible_nodes(nodes)
             total_bundles = device_group.gpu_cells
-            topology_nodes = ()
-            if gpu_node_domains and topology_shard_degree is not None:
-                from cosmos_framework.posttrain.control.placement.topology import wait_for_gpu_topology
-
-                topology_nodes = wait_for_gpu_topology(
-                    ray.nodes,
-                    gpu_node_domains,
-                    shard_degree=topology_shard_degree,
-                    expected_gpus=total_bundles,
-                    cpus_per_gpu=len(device_group.actor_groups),
-                    rollout_degree=math.lcm(
-                        *(
-                            actor.ranks // (actor.actor_group.nodes_per_replica or 1)
-                            for actor in device_group.actor_groups
-                            if any(member.role == "rollout" for member in actor.actor_group.members)
-                        )
-                    ),
-                    timeout_s=PLACEMENT_GROUP_READY_TIMEOUT_S,
-                )
+            topology_nodes = pinned.get(device_group.name, ())
+            if topology_nodes:
                 bundles_per_pg = topology_nodes[0].gpus
-                # Node-local TP still requires a full engine on one host. A multi-node TP group
-                # occupies consecutive complete hosts, all in one declared fabric domain.
-                for actor in device_group.actor_groups:
-                    if width := actor.actor_group.nodes_per_replica:
-                        if bundles_per_pg * width != actor.ranks:
-                            raise ValueError(f"TP replica needs {actor.ranks} GPUs on {width} whole nodes")
-                        for start in range(0, len(topology_nodes), width):
-                            if len({n.domain for n in topology_nodes[start : start + width]}) != 1:
-                                raise ValueError(f"TP replica {start // width} crosses declared fabric domains")
-                logger.info(
-                    "Pinned GPU topology (domain, address, GPUs): %s",
-                    [(node.domain, node.address, node.gpus) for node in topology_nodes],
-                )
             else:
                 bundles_per_pg = _bundles_per_placement_group(eligible_nodes, device_group)
             _validate_peer_gpu_exposure(
@@ -1818,29 +1864,48 @@ def bind_device_groups(
 
     train_layout_matches: dict[str, bool] = {}
     train_dp_coords: dict[str, dict[tuple[int, int], tuple[int, int]]] = {}
-    for spawned_group in spawned:
-        actor_group = spawned_group.resolved
+
+    def _setup_one(group: _SpawnedActorGroup) -> tuple[str, bool, dict[tuple[int, int], tuple[int, int]]]:
+        actor_group = group.resolved
         dp_coords: dict[tuple[int, int], tuple[int, int]] = {}
-        train_layout_matches[actor_group.name] = _guard_bind(
-            lambda actor_group=actor_group, grid=spawned_group.grid, dp_coords=dp_coords: setup_grid(
-                grid,
-                actor_group.actor_group.setup,
-                replicas=actor_group.replicas,
-                ranks=actor_group.ranks,
-                threshold=threshold,
-                materialize_names=tuple(worker.name for worker in actor_group.actor_group.members if worker.needs_bulk),
-                dist_scope=actor_group.dist_scope,
-                model_parallelism=actor_group.model_parallelism,
-                context_parallel=actor_group.context_parallel,
-                expected_names=tuple(worker.name for worker in actor_group.actor_group.members),
-                check_train_layout=any(worker.role == "trainer" for worker in actor_group.actor_group.members),
-                data_pool_config=data_pool_config,
-                data_plane=data_plane,
-                dp_coords_out=dp_coords,
-            )
+        matches = setup_grid(
+            group.grid,
+            actor_group.actor_group.setup,
+            replicas=actor_group.replicas,
+            ranks=actor_group.ranks,
+            threshold=threshold,
+            materialize_names=tuple(worker.name for worker in actor_group.actor_group.members if worker.needs_bulk),
+            dist_scope=actor_group.dist_scope,
+            model_parallelism=actor_group.model_parallelism,
+            context_parallel=actor_group.context_parallel,
+            expected_names=tuple(worker.name for worker in actor_group.actor_group.members),
+            check_train_layout=any(worker.role == "trainer" for worker in actor_group.actor_group.members),
+            data_pool_config=data_pool_config,
+            data_plane=data_plane,
+            dp_coords_out=dp_coords,
         )
-        if dp_coords:
-            train_dp_coords[actor_group.name] = dp_coords
+        return actor_group.name, matches, dp_coords
+
+    def _setup_all() -> None:
+        if parallel_setup:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            # All grids have already rendezvoused and passed the transport probe. Only
+            # submit independent setups in parallel. Keep rollback on the driver thread.
+            executor = ThreadPoolExecutor(max_workers=len(spawned), thread_name_prefix="role-setup")
+            try:
+                pending = [executor.submit(_setup_one, group) for group in spawned]
+                results = [task.result() for task in as_completed(pending)]
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            results = [_setup_one(group) for group in spawned]
+        for name, matches, coords in results:
+            train_layout_matches[name] = matches
+            if coords:
+                train_dp_coords[name] = coords
+
+    _guard_bind(_setup_all)
 
     if rollout_broadcast is not None:
         rollout_spawned = spawned_by_name[rollout_broadcast.actor_group]
@@ -2006,6 +2071,7 @@ def bind_device_groups(
             train_layout_matches=train_layout_matches[actor_group.name],
             wg_context_parallel={worker.name: worker.context_parallel for worker in members},
             weight_routes=routes,
+            weight_route_setup_timeout=(weight_sync_setup_timeout if actor_group.name == policy_actor_name else None),
             weight_broadcast_enabled=(
                 rollout_broadcast is not None and actor_group.name == rollout_broadcast.actor_group
             ),

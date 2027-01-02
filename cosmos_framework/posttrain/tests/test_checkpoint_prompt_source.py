@@ -87,6 +87,26 @@ def _trainer(checkpoint_format: str) -> LLMTrainer:
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_single_turn_r3_settings_follow_trainer_without_a_prompt_cursor(tmp_path: Path) -> None:
+    settings = dict(r3_snapshot_target_group_only=True, r3_skip_decode_snapshot=False, engine_core_numa_affinity=False)
+    for checkpoint_format in ("consolidated", "dcp"):
+        trainer = _trainer(checkpoint_format)
+        assert "single_turn_r3" not in trainer._trainer_state()
+        trainer.single_turn_r3 = settings
+        trainer.train([])
+        trainer.train([])
+        checkpoint = str(tmp_path / checkpoint_format / "iter_000002")
+        trainer.save(checkpoint, publish=False)
+        trainer.finalize_checkpoints()
+        state = trainer.checkpoint_manager.load_component(checkpoint, "trainer")
+        assert state is not None and state["single_turn_r3"] == settings
+        assert not state["data_state_required"]
+        assert trainer.checkpoint_manager.load_component(checkpoint, "data") is None
+        assert _trainer(checkpoint_format).load(checkpoint) == 2
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 @pytest.mark.parametrize("checkpoint_format", ["consolidated", "dcp"])
 def test_prompt_cursor_checkpoint_round_trip_and_required_state(tmp_path: Path, checkpoint_format: str) -> None:
     source = _source()

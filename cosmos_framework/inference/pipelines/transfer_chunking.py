@@ -102,7 +102,14 @@ def generate_transfer_chunks(
             inputs, chunk, sample=sample, temporal_compression_factor=temporal_compression_factor
         )
         current_conditional_frames = chunk.current_conditional_frames
-        chunk_options = {**options, "seed": [(seed + chunk_id) % (MAX_SEED + 1)], "control": [entry]}
+        # Ranks that share forward collectives agree on the calls left before any forward, so clips with different
+        # chunk counts fail together instead of one rank sampling alone.
+        chunk_options = {
+            **options,
+            "seed": [(seed + chunk_id) % (MAX_SEED + 1)],
+            "control": [entry],
+            "sampling_calls_remaining": geometry.num_chunks - chunk_id,
+        }
         # :2241-2273: one generation on the chunk's batch; the decode clamped to the decoder range on the CPU.
         output_video = _decoded_chunk(generate(list(model_captions), **chunk_options)).clamp(-1, 1).cpu()
 

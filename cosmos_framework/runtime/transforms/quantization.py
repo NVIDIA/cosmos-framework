@@ -16,6 +16,7 @@ from torch.distributed.tensor import DTensor, distribute_tensor
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.model.common.modelopt_float8_linear import _ModelOptFloat8Linear
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.transforms.applied_quantization import mark_applied_quantization
 
 
 # module top level. These two helpers are the only torchao consumers, but this
@@ -440,6 +441,7 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
         raise ValueError(f"Unsupported quantization method: {quantization_config.method}")
 
     _reclaim_and_log_gpu_memory("after quantization")
+    mark_applied_quantization(model, str(quantization_config.method))
     log.info(f"Applied runtime PTQ method={quantization_config.method}, matched_count={len(matched_fqns)}")
     log.debug(f"Runtime PTQ matched_fqns={matched_fqns}")
     return matched_fqns
@@ -772,4 +774,5 @@ def apply_modelopt_fp8_checkpoint_inplace(
         f"({sharded_count} sharded / {len(converted_fqns) - sharded_count} replicated)"
     )
     log.debug(f"ModelOpt FP8 matched_fqns={converted_fqns}")
+    mark_applied_quantization(model, "modelopt_fp8")
     return converted_fqns

@@ -30,20 +30,13 @@ from typing import Any
 import torch
 
 from cosmos_framework.configs.core import instantiate
+from cosmos_framework.datasets.generator.packing_alignment import (
+    FP8_PAD_MULTIPLE as FP8_PAD_MULTIPLE,
+)
+from cosmos_framework.datasets.generator.packing_alignment import (
+    round_up_to_multiple as round_up_to_multiple,
+)
 from cosmos_framework.runtime.logging import log
-
-# The collate (datasets/reasoner/collate_fn.py) right-pads every row up to a multiple of this for FP8.
-# The packer rounds its padded-cost / over_budget accounting to the SAME multiple so the two cannot
-# diverge: a mismatch would silently make the budget gate and the over_budget telemetry disagree with
-# the real batch shape. There is no per-run knob -- this is fixed by the FP8 kernel requirement.
-FP8_PAD_MULTIPLE = 16
-
-
-def round_up_to_multiple(value: int, multiple: int = FP8_PAD_MULTIPLE) -> int:
-    """Round ``value`` up to a positive alignment ``multiple``."""
-    if multiple <= 0:
-        raise ValueError(f"multiple must be positive, got {multiple}")
-    return (value + multiple - 1) // multiple * multiple
 
 
 class Modality(Enum):

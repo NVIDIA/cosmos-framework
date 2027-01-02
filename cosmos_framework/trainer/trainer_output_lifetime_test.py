@@ -199,7 +199,10 @@ def _exercise_output_lifetime(
     trainer.straggler_detector = SimpleNamespace(profile_section=_context, generate_report=_noop)
     model = SimpleNamespace(
         training=True,
-        config=SimpleNamespace(joint_attn_implementation="multiview"),
+        # The executor (this object, see instantiate below) names the attention pathway the allocator stats record.
+        config=SimpleNamespace(),
+        joint_attn_implementation="multiview",
+        releases_cp_raw_batch_after_preprocessing=False,
         _cp_window_slot=0,
         parallel_dims=SimpleNamespace(
             cp_enabled=cp_size > 1, cp_mesh=SimpleNamespace(size=lambda: cp_size, get_group=lambda: None)

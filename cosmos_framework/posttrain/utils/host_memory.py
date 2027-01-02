@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from cosmos_framework.posttrain.utils.log import logger
 
@@ -62,8 +63,8 @@ def _read_text(path: str) -> str | None:
         return None
 
 
-def _read_bytes_value(path: str) -> float | None:
-    """A single integer byte count in GiB; ``None`` when unreadable, non-numeric, or unlimited."""
+def _read_bytes_value(path: str) -> int | None:
+    """A single integer byte count; ``None`` when unreadable, non-numeric, or unlimited."""
     text = _read_text(path)
     if text is None:
         return None
@@ -77,15 +78,15 @@ def _read_bytes_value(path: str) -> float | None:
     # cgroup v1 reports "no limit" as a very large number (PAGE_COUNTER_MAX * PAGE_SIZE).
     if value >= 2**60:
         return None
-    return value / _GIB
+    return value
 
 
-def _meminfo_kib(text: str, key: str) -> float | None:
+def _meminfo_bytes(text: str, key: str) -> int | None:
     for line in text.splitlines():
         name, _, rest = line.partition(":")
         if name.strip() == key:
             try:
-                return int(rest.split()[0]) * 1024 / _GIB
+                return int(rest.split()[0]) * 1024
             except (IndexError, ValueError):
                 return None
     return None
@@ -110,7 +111,41 @@ def _cgroup_paths(proc_root: str) -> tuple[str | None, str | None]:
     return v2_path, v1_path
 
 
-def _cgroup_memory(proc_root: str, cgroup_root: str) -> tuple[float | None, float | None, str | None]:
+def allocated_memory_bytes(proc_root: str = "/proc", cgroup_root: str = "/sys/fs/cgroup") -> int:
+    """Effective node allocation, independent of current usage and page cache."""
+
+    def slurm(name: str) -> int:
+        try:
+            return max(0, int(os.environ.get(name, "0")))
+        except ValueError:
+            return 0
+
+    mib = slurm("SLURM_MEM_PER_NODE") or slurm("SLURM_MEM_PER_CPU") * slurm("SLURM_CPUS_ON_NODE")
+    limits = [mib << 20]
+    total = _meminfo_bytes(_read_text(os.path.join(proc_root, "meminfo")) or "", "MemTotal")
+    if total is None:
+        try:
+            total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError):
+            total = 0
+    limits.append(total)
+
+    # Slurm can leave a task or step unlimited while enforcing the allocation at the job ancestor.
+    v2, v1 = _cgroup_paths(proc_root)
+    root = Path(cgroup_root)
+    for path, mount, filename in (
+        (v2, root, "memory.max"),
+        (v1, root / "memory", "memory.limit_in_bytes"),
+    ):
+        relative = Path(os.path.normpath(path or "/").lstrip("/"))
+        for directory in (relative, *relative.parents):
+            limit = _read_bytes_value(str(mount / directory / filename))
+            if limit is not None:
+                limits.append(limit)
+    return min((value for value in limits if value > 0), default=0)
+
+
+def _cgroup_memory(proc_root: str, cgroup_root: str) -> tuple[int | None, int | None, str | None]:
     """``(used, limit, source)`` for the innermost cgroup that exposes memory accounting."""
     v2_path, v1_path = _cgroup_paths(proc_root)
     if v2_path is not None:
@@ -133,18 +168,22 @@ def host_memory(proc_root: str = "/proc", cgroup_root: str = "/sys/fs/cgroup") -
     defaults are the live kernel interfaces. Never raises: unreadable sources become ``None``.
     """
     status = _read_text(os.path.join(proc_root, "self", "status"))
-    rss = _meminfo_kib(status, "VmRSS") if status is not None else None
+    rss = _meminfo_bytes(status, "VmRSS") if status is not None else None
     used, limit, source = _cgroup_memory(proc_root, cgroup_root)
     meminfo = _read_text(os.path.join(proc_root, "meminfo"))
-    total = _meminfo_kib(meminfo, "MemTotal") if meminfo is not None else None
-    available = _meminfo_kib(meminfo, "MemAvailable") if meminfo is not None else None
+    total = _meminfo_bytes(meminfo, "MemTotal") if meminfo is not None else None
+    available = _meminfo_bytes(meminfo, "MemAvailable") if meminfo is not None else None
+
+    def gib(value: int | None) -> float | None:
+        return value / _GIB if value is not None else None
+
     return HostMemory(
-        rss_gib=rss,
-        cgroup_used_gib=used,
-        cgroup_limit_gib=limit,
+        rss_gib=gib(rss),
+        cgroup_used_gib=gib(used),
+        cgroup_limit_gib=gib(limit),
         cgroup_source=source,
-        mem_total_gib=total,
-        mem_available_gib=available,
+        mem_total_gib=gib(total),
+        mem_available_gib=gib(available),
     )
 
 

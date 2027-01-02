@@ -134,3 +134,103 @@ def test_cached_counts_return_while_next_rollout_holds_producer(
     finally:
         ray.get(producer.release_rollout.remote(), timeout=15)
         handle.release()
+
+
+def test_strategy_separates_same_count_cached_slices(planning_hosts: tuple[Any, Any, Any]) -> None:
+    leader, _, _ = planning_hosts
+    rows = _rows()
+    handle = CollectiveHandle({(0, 0): ray.put(rows)}, (1, 1), getter=ray.get)
+    grid = GridBackend({(0, 0): ("leader", leader)}, shape=(1, 2))
+    try:
+        layouts = []
+        for strategy in ("long_short", "ffd", "long_short"):
+            counts = grid.plan_token_batches(
+                "policy", handle, 1, 32, dispatch_profile="grpo_token_packing", token_pack_strategy=strategy
+            )
+            assert counts == (1,)
+            by_pass = []
+            for method in ("compute_reference_logprobs", "train"):
+                lanes = []
+                for rank in range(2):
+                    args, _ = grid._actor_args(
+                        0,
+                        rank,
+                        (1, 2),
+                        (handle,),
+                        dict(
+                            mini=0,
+                            micro=0,
+                            n_mini=1,
+                            n_micro=1,
+                            train_token_budget=32,
+                            token_pack_strategy=strategy,
+                            packing_micro_counts=counts,
+                            ahead_pass=True,
+                        ),
+                        kind="trainer",
+                        method=method,
+                        dispatch_profile="grpo_token_packing",
+                    )
+                    selected = _resolve_dispatched(args[0], LocalStoreMover(), True, dp_rank=rank, dp_world=2)
+                    lanes.append([row.id for row in selected])
+                by_pass.append(lanes)
+            assert by_pass[0] == by_pass[1]
+            layouts.append(by_pass[0])
+        assert layouts[0] == layouts[2] and layouts[0] != layouts[1]
+        assert len(handle.train_micro_counts) == len(handle.partition_slices) == 2
+    finally:
+        handle.release()
+
+
+def test_packed_agent_joins_distinct_scored_teacher_shards(planning_hosts: tuple[Any, Any, Any]) -> None:
+    from cosmos_framework.posttrain.schema.trajectory import RecordedSegment
+    from cosmos_framework.posttrain.workers.token_batching import agent_slots, token_batch_plan
+
+    leader, _, _ = planning_hosts
+    grid = GridBackend({(0, 0): ("leader", leader)}, shape=(1, 2))
+    rows = _rows()
+    for row in rows:
+        transition = row.transitions[0]
+        transition.recorded = RecordedSegment(
+            directory="/unused",
+            index=0,
+            sha256=row.id,
+            last_request_id=row.id,
+            session_id=row.id,
+            segment_id=row.id,
+            tokens=2,
+            trained_tokens=1,
+            weight_version=0,
+        )
+        transition.policy_info = {"weight_version": 0}
+    # Teacher ranks return disjoint shards whose concatenation differs from the source order.
+    handle = CollectiveHandle({(0, 0): ray.put(rows[1::2]), (0, 1): ray.put(rows[::2])}, (1, 2), getter=ray.get)
+    try:
+        for strategy in ("long_short", "ffd"):
+            (steps,) = token_batch_plan(rows, 1, 2, 8, strategy=strategy)
+            slots = agent_slots(steps, signed=True)
+            for rank in range(2):
+                args, _ = grid._actor_args(
+                    0,
+                    rank,
+                    (1, 2),
+                    (handle,),
+                    dict(
+                        mini=0,
+                        micro=0,
+                        n_mini=1,
+                        n_micro=1,
+                        train_token_budget=8,
+                        token_pack_strategy=strategy,
+                        packing_micro_counts=(1,),
+                        recorded_slots=slots,
+                    ),
+                    kind="trainer",
+                    method="train",
+                    dispatch_profile="agent_mopd_token_packing",
+                )
+                assert args[0].rank_slice is not None
+                selected = _resolve_dispatched(args[0], LocalStoreMover(), True, dp_rank=rank, dp_world=2)
+                assert [r.id for r in selected] == [r.id for r in steps[0][rank]]
+    finally:
+        handle.release()

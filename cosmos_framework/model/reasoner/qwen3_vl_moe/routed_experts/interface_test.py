@@ -113,8 +113,7 @@ def test_configure_moe_grouped_gemm_rejects_bad_choices_before_changing_anything
     with pytest.raises(ValueError, match="Unsupported MoE grouped GEMM"):
         configure_moe_grouped_gemm(model, "cutlass")
     assert model[0].backend_config == MoEBackendConfig()
-    with pytest.raises(ValueError, match="needs a model with routed MoE experts"):
-        configure_moe_grouped_gemm(torch.nn.Linear(2, 2), "quack_dynamic")
+    assert configure_moe_grouped_gemm(torch.nn.Linear(2, 2), "quack_dynamic") == 0  # a dense model: no-op
     assert configure_moe_grouped_gemm(torch.nn.Linear(2, 2), "torch") == 0
 
 

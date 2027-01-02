@@ -222,6 +222,7 @@ def row_projection_request(
     temperature: float = 1.0,
     entropy: bool = False,
     support: torch.Tensor | None = None,
+    fp32_logits: bool = False,
 ) -> ProjectionRequest:
     """Score one recorded row at already aligned predicting positions."""
     ids = targets[:, None]
@@ -234,4 +235,5 @@ def row_projection_request(
         entropy=entropy,
         other_start=1 if support is not None else None,
         native_temperature=False,
+        fp32_logits=fp32_logits,
     )

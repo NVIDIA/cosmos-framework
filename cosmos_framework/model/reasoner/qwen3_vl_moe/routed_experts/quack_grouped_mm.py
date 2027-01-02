@@ -12,6 +12,8 @@ the sequence-length race described in quack issue 206.
 import dataclasses
 import functools
 import inspect
+from collections.abc import Callable
+from contextvars import ContextVar
 
 import torch
 from torch import Tensor
@@ -110,11 +112,19 @@ def _gemm_config(setting: GemmSetting, capability: int):
     )
 
 
+_layout_observer: ContextVar[Callable[[str, Tensor, Tensor, Tensor, Tensor | None, Tensor | None], None] | None] = (
+    ContextVar("quack_layout_observer", default=None)
+)
+
+
 def _gemm(
     a: Tensor, b: Tensor, out: Tensor, *, cu_seqlens_m: Tensor | None = None, cu_seqlens_k: Tensor | None = None
 ) -> None:
     """quack's GEMM with the pinned setting, called through the function behind its autotuner."""
     require_sm100(a.device)
+    observer = _layout_observer.get()
+    if observer is not None:
+        observer("gemm", a, b, out, cu_seqlens_m, cu_seqlens_k)
     from quack.gemm_interface import gemm_tuned
 
     _disable_pdl()

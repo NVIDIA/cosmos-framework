@@ -1559,3 +1559,126 @@ def test_prepared_native_upsampling_refuses_multiple_replicas_before_generation(
     with pytest.raises(ValueError, match="Native prompt upsampling needs one replica"):
         owner.generate_prepared_batch([sample], {"ai_caption": ["cube"]}, save_outputs=False)
     assert calls == []
+
+
+def test_inference_observer_excludes_warmup_and_reports_each_measured_pass(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    executor = RecordingPipeline(_snapshot(tmp_path))
+    owner = Inferencer.from_executor(cast(Any, executor))
+    owner.use_torch_compile = False
+    events = []
+
+    @contextmanager
+    def observe(device: torch.device, qualified: bool):
+        events.append(("start", str(device), qualified, len(executor.calls)))
+        yield
+        events.append(("end", str(device), qualified, len(executor.calls)))
+
+    owner.inference_context = observe
+    results = owner.run([_request(tmp_path)], tmp_path / "out", warmup=1, num_iterations=2, benchmark=True)
+
+    assert events == [
+        ("start", "cpu", True, 1),
+        ("end", "cpu", True, 2),
+        ("start", "cpu", True, 2),
+        ("end", "cpu", True, 3),
+    ]
+    assert results[0].status == "success"
+    assert results[0].outputs[0].files == [tmp_path / "out/sample/vision.jpg"]
+    assert Image.open(results[0].outputs[0].files[0]).size == (256, 256)
+
+
+def test_inference_observer_closes_before_output_encoding(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    executor = RecordingPipeline(_snapshot(tmp_path))
+    owner = Inferencer.from_executor(cast(Any, executor))
+    owner.use_torch_compile = False
+    output = tmp_path / "out/sample/vision.jpg"
+    events = []
+
+    @contextmanager
+    def observe(device: torch.device, qualified: bool):
+        events.append(("start", str(device), qualified, output.exists()))
+        yield
+        events.append(("end", str(device), qualified, output.exists()))
+
+    owner.inference_context = observe
+    results = owner.run([_request(tmp_path)], tmp_path / "out")
+
+    assert events == [("start", "cpu", True, False), ("end", "cpu", True, False)]
+    assert results[0].outputs[0].files == [output]
+    assert Image.open(output).size == (256, 256)
+
+
+def test_compiled_inference_is_reported_unqualified(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    executor = RecordingPipeline(_snapshot(tmp_path))
+    owner = Inferencer.from_executor(cast(Any, executor))
+    owner.use_torch_compile = True
+    events = []
+
+    @contextmanager
+    def observe(device: torch.device, qualified: bool):
+        events.append((str(device), qualified))
+        yield
+
+    owner.inference_context = observe
+    results = owner.run([_request(tmp_path)], tmp_path / "out")
+
+    assert events == [("cpu", False)]
+    assert results[0].outputs[0].files == [tmp_path / "out/sample/vision.jpg"]
+    assert Image.open(results[0].outputs[0].files[0]).size == (256, 256)
+
+
+def test_inference_failure_exits_observer_and_preserves_workload_error(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    class FailingPipeline(RecordingPipeline):
+        def generate(self, captions: list[str], **kwargs: Any) -> list[torch.Tensor]:
+            raise RuntimeError("generation failed")
+
+    executor = FailingPipeline(_snapshot(tmp_path))
+    owner = Inferencer.from_executor(cast(Any, executor))
+    owner.use_torch_compile = False
+    events = []
+
+    @contextmanager
+    def observe(device: torch.device, qualified: bool):
+        events.append(("start", str(device), qualified))
+        try:
+            yield
+        finally:
+            events.append(("end", str(device), qualified))
+
+    owner.inference_context = observe
+    with pytest.raises(ValueError) as error:
+        owner.run([_request(tmp_path)], tmp_path / "out")
+
+    assert str(error.value) == "Error generating sample 'sample': generation failed"
+    assert str(error.value.__cause__) == "generation failed"
+    assert events == [("start", "cpu", True), ("end", "cpu", True)]
+    assert (tmp_path / "out/sample/vision.jpg").exists() is False
+
+
+def test_unsupported_reasoner_reports_unqualified_work(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+
+    executor = RecordingPipeline(_snapshot(tmp_path))
+    owner = Inferencer.from_executor(cast(Any, executor))
+    owner.use_torch_compile = False
+    events = []
+
+    @contextmanager
+    def observe(device: torch.device, qualified: bool):
+        events.append((str(device), qualified))
+        yield
+
+    owner.inference_context = observe
+    results = owner.run([_request(tmp_path, model_mode="reasoner")], tmp_path / "out")
+
+    assert events == [("cpu", False)]
+    assert results[0].outputs[0].files == [tmp_path / "out/sample/reasoner_text.txt"]
+    assert (tmp_path / "out/sample/reasoner_text.txt").read_text() == "a blue cube"

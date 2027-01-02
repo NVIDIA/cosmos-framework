@@ -54,6 +54,44 @@ def _attempts(root: Path, *, delegated: bool = True) -> list[AttemptRecord]:
     return attempts
 
 
+def test_agent_grpo_mean_only_advantages_reach_every_recorded_row(
+    tmp_path: Path,
+) -> None:
+    from cosmos_framework.posttrain.config.rl import GRPOConfig
+
+    attempts = _attempts(tmp_path)
+    for size, filters in ((2, []), (3, []), (2, ["env_setup_failed"])):
+        rl = GRPOConfig(unbiased_advantage=True, trajectory_filter=filters)
+        sampling = SamplingContract(temperature=1.0)
+        roles = [
+            AgentEpisodeRole(
+                sampling,
+                512,
+                size,
+                trajectory_filter=tuple(rl.trajectory_filter),
+                unbiased_advantage=rl.unbiased_advantage,
+            )
+        ]
+        for role in roles:
+            role.admit(attempts, 3)
+            rows = role.rows(attempts, min_group_size=2)
+            assert {row.session for row in rows} == {"e0", "e1"}
+            for row in rows:
+                assert row.transitions[0].advantage == (-0.5 if row.session == "e0" else 0.5)
+
+    for mean_only, expected in ((False, 1.0 / (1 + 1e-6)), (True, 0.0)):
+        role = AgentEpisodeRole(
+            SamplingContract(temperature=1.0),
+            512,
+            2,
+            trajectory_filter=("env_setup_failed",),
+            unbiased_advantage=mean_only,
+        )
+        role.admit(attempts[1:], 3)
+        rows = role.rows(attempts[1:])
+        assert rows and all(row.transitions[0].advantage == pytest.approx(expected) for row in rows)
+
+
 @pytest.mark.parametrize("delegated,expected_tokens", [(True, 7), (False, 14)])
 def test_grpo_and_ppo_select_the_same_actions_without_changing_recordings(
     tmp_path: Path, delegated: bool, expected_tokens: int
@@ -196,6 +234,11 @@ def test_only_a_root_cut_masks_the_episode(tmp_path: Path, cut_request: str, mas
     rows = role.rows(attempts)
     assert len(rows) == 2 * (2 - masked)
     assert {row.transitions[0].algo_extra[PROMPT_TRAINED_TOKENS] for row in rows} == {7 * (2 - masked)}
+    unified = AgentEpisodeRole(SamplingContract(temperature=1.0), 512, 2, mask_truncated=True, unified_admission=True)
+    unified.admit(attempts, 3)
+    # A masked cut still contributes its reward to the baseline and tie decision.
+    assert unified.masking(attempts)["informative_groups"] == 1
+    assert len(unified.rows(attempts)) == len(rows)
 
 
 @pytest.mark.parametrize("damage", ["context", "overlap", "count"])
@@ -359,6 +402,62 @@ def test_malformed_codex_source_filters_only_its_episode(
     assert [row.session for row in role.rows(attempts)] == ["good", "good"]
 
 
+def test_unified_binding_filters_stale_members_and_preserves_integrity_checks(tmp_path: Path) -> None:
+    def attempt(name: str, version: int, *, abort: str | None = None) -> AttemptRecord:
+        path = write_episode(
+            tmp_path / name,
+            [SegmentPlan([([5], [11, 12])])],
+            weight_version=version,
+            weight_update_mode="retract",
+            session_id=name,
+        )
+        trace = json.loads((path / "trace.json").read_text())
+        trace["metadata"]["weight_version"] = 1  # An early admission with fresh output is allowed.
+        if abort:
+            trace.update(state="ABORTED", abort_reason=abort, complete=False)
+        (path / "trace.json").write_text(json.dumps(trace))
+        return AttemptRecord(name, "A", "failed" if abort else "completed", None if abort else 1.0, str(path))
+
+    attempts = [
+        attempt("old", 1),
+        attempt("fresh", 3),
+        attempt("aborted", 1, abort="staleness_aborted"),
+        AttemptRecord("expired", "A", "staleness_aborted", None, None),
+    ]
+    role = AgentEpisodeRole(SamplingContract(temperature=1.0), 64, len(attempts), unified_admission=True)
+    cold = role.bind_weight_version(attempts, 4, exact_version=False, min_weight_version=2)
+    assert all(v.admitted for v in cold)
+    assert [v.filtered for v in cold] == ["stale", None, "stale", "stale"]
+    role.discard()
+    for item in attempts:
+        role.admit_trial(item, 3, exact_version=False)
+        if item.directory:
+            # Rebinding must use cached version evidence, even after the trace becomes unavailable.
+            (Path(item.directory) / "trace.json").unlink()
+    assert role.bind_weight_version(attempts, 4, exact_version=False, min_weight_version=2) == cold
+    (row,) = role.rows(attempts)
+    assert row.session == "fresh" and row.transitions[0].recorded.weight_version == 4
+
+    # An environment that never started automatically aborts an unused session.
+    path = write_episode(tmp_path / "setup", [], weight_version=1, weight_update_mode="retract")
+    trace = json.loads((path / "trace.json").read_text())
+    trace.update(state="ABORTED", abort_reason=None, complete=False)
+    (path / "trace.json").write_text(json.dumps(trace))
+    setup = AttemptRecord("setup", "A", "failed", None, str(path), "EnvironmentStartTimeoutError")
+    verdict = role.admit_trial(setup, 4, exact_version=False)
+    assert verdict.admitted and verdict.filtered == "env_setup_failed" and verdict.trained_rows == 0
+
+    trace["metadata"]["purpose"] = "evaluation"
+    (path / "trace.json").write_text(json.dumps(trace))
+    rejected = [
+        replace(setup, episode_id="wrong-purpose"),
+        attempt("future", 5),
+        attempt("infra", 3, abort="publication_failed"),
+        AttemptRecord("stop", "A", "shutdown", None, None),
+    ]
+    assert not any(v.admitted for v in role.bind_weight_version(rejected, 4, exact_version=False, min_weight_version=2))
+
+
 def test_rebinding_filtered_trials_preserves_scored_failures() -> None:
     attempts = [
         AttemptRecord("scored", "initial", "completed", 0.0, None),
@@ -380,6 +479,9 @@ def test_trajectory_filter_separates_unscored_from_scored_ineligible_episodes(tm
         AttemptRecord("a2", "g", "completed", 0.0, str(bad)),
         AttemptRecord("a3", "g", "failed", None, None, exception_type="AgentTimeoutError"),
         AttemptRecord("a4", "g", "completed", 0.0, None),
+        AttemptRecord("a5", "g", "failed", 0.0, str(good), exception_type="MCPTransportError"),
+        AttemptRecord("a6", "g", "failed", 0.0, str(good), exception_type="NonZeroAgentExitCodeError"),
+        AttemptRecord("a7", "g", "failed", 0.0, str(good), exception_type="StirrupRunnerError"),
     ]
     role = AgentEpisodeRole(
         SamplingContract(temperature=1.0),
@@ -395,4 +497,8 @@ def test_trajectory_filter_separates_unscored_from_scored_ineligible_episodes(tm
         (False, None, False, "session admitted under weight version 99, expected 3"),
         (True, "timeout", False, "no stored trajectory"),
         (True, "env_setup_failed", True, "no stored trajectory"),
+        (True, "env_setup_failed", False, "MCPTransportError"),
+        (True, None, False, None),
+        (True, "env_setup_failed", False, "StirrupRunnerError"),
     ]
+    assert verdicts[5].trained_rows == 0 and verdicts[6].trained_rows > 0 and verdicts[7].trained_rows == 0

@@ -29,6 +29,7 @@ from dataclasses import asdict
 from typing import Any
 
 from cosmos_framework.posttrain.checkpoint.io import load_component
+
 from cosmos_framework.posttrain.utils.identity import (
     json_identity_differences,
     json_identity_drift,
@@ -205,7 +206,7 @@ def grpo_continuation_identity(config: Any, rl: Any, *, world_size: int) -> dict
 
 
 def continuation_drift(saved: Any, configured: dict[str, Any], ignored: Iterable[str]) -> list[dict[str, Any]]:
-    """Compare shared facts except ignored top-level keys. A missing selective mode always means off."""
+    """Compare shared facts, treating newly introduced numerical modes as off for older checkpoints."""
     skip = set(ignored)
 
     def compared(identity: dict[str, Any]) -> dict[str, Any]:

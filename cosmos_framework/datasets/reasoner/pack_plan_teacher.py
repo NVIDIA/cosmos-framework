@@ -23,6 +23,7 @@ and loader unchanged:
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import socket
@@ -282,6 +283,37 @@ def build_teacher(
     return out | {"n_mismatch": n_mismatch, "mismatch_blocks": mismatch_blocks, "bad_blocks": bad_blocks}
 
 
+def teacher_units(plan_dir: str, teacher_root: str | None = None) -> tuple[str, list[str]]:
+    """The teacher root a run reads (``teacher_root``, or the plan's only declared root) and the plan's unit list.
+    Megatron ``_check_run``: the root must be one the plan was built on."""
+    listed = json.loads(_read_all(os.path.join(plan_dir, "teacher_units.json")))
+    roots = [str(r) for r in listed.get("roots", [])]
+    units = [str(u) for u in listed.get("units", [])]
+    if teacher_root is None:
+        manifest = json.loads(_read_all(os.path.join(plan_dir, "manifest.json")))
+        declared = (manifest.get("teacher") or {}).get("roots", [])
+        if len(declared) != 1:
+            raise ValueError(f"{plan_dir}: name teacher_root; the manifest declares roots {declared}")
+        teacher_root = str(declared[0])
+    if os.path.realpath(teacher_root) not in {os.path.realpath(r) for r in roots}:
+        raise ValueError(f"teacher root {teacher_root} is not a root the plan was built on: {roots}")
+    if not units:
+        raise ValueError(f"{plan_dir}: no teacher units")
+    return teacher_root, units
+
+
+def teacher_identity(plan_dir: str, teacher_root: str | None = None) -> str | None:
+    """A content identifier of the teacher a run reads: the SHA-256 of the row-file SHA-256s that the first unit's
+    ``meta.json`` records (None when it records none). A relocated copy keeps it; another teacher of the same plan
+    changes it. Only the first unit is read, so this is a start-up check, not a full verification."""
+    root, units = teacher_units(plan_dir, teacher_root)
+    files = json.loads(_read_all(f"{root}/{units[0]}/meta.json")).get("files") or {}
+    digests = {name: (files.get(name) or {}).get("sha256") for name in ROW_FILES}
+    if not all(digests.values()):
+        return None
+    return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+
+
 class PackPlanTeacherDataset(Dataset[dict[str, torch.Tensor]]):
     """A CE ``PackPlanDataset`` row plus the teacher rows of its blocks (Megatron ``PackPlanDataset`` with a teacher).
     ``max_token_mismatch`` -1 = no limit."""
@@ -304,21 +336,8 @@ class PackPlanTeacherDataset(Dataset[dict[str, torch.Tensor]]):
         self.max_token_mismatch = int(max_token_mismatch)
         self.eod_probe_rows = int(eod_probe_rows)
         self.mass_tol = mass_tol
-        listed = json.loads(_read_all(str(base.plan_dir / "teacher_units.json")))
-        roots = [str(r) for r in listed.get("roots", [])]
-        self.units: list[str] = [str(u) for u in listed.get("units", [])]
-        if teacher_root is None:
-            manifest = json.loads(_read_all(str(base.plan_dir / "manifest.json")))
-            declared = (manifest.get("teacher") or {}).get("roots", [])
-            if len(declared) != 1:
-                raise ValueError(f"{base.plan_dir}: name teacher_root; the manifest declares roots {declared}")
-            teacher_root = str(declared[0])
-        # Megatron _check_run: the root is one the plan was built on, the corpus EOD is unique, the first unit fits.
-        if os.path.realpath(teacher_root) not in {os.path.realpath(r) for r in roots}:
-            raise ValueError(f"teacher root {teacher_root} is not a root the plan was built on: {roots}")
-        if not self.units:
-            raise ValueError(f"{base.plan_dir}: no teacher units")
-        self.root = teacher_root
+        self.root, self.units = teacher_units(str(base.plan_dir), teacher_root)
+        # Megatron _check_run: the corpus EOD is unique, the first unit fits.
         eods = self._corpus_eods()
         if len(eods) != 1:
             raise ValueError(

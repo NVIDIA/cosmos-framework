@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""The three bidirectional joint sensor samplers (retirement map item 3a, row 14): legacy ``transfer.py``'s
+"""Joint sensor generation, including causal radar replay, and shared sensor decoding (retirement map item 3a, row 14): legacy ``transfer.py``'s
 ``generate_joint_cam_lidar_sample`` (:3388), ``generate_joint_cam_radar_sample`` (:3717) and
 ``generate_joint_cam_lidar_radar_sample`` (:3976) on the route's executor.
 
-Each sampler is one shape: the shared camera side, the sensor controls, the formatted prompt, the training-shaped batch
+The bidirectional route uses the shared camera side, the sensor controls, the formatted prompt, the training-shaped batch
 (``joint_sensor_requests``), ONE ``generate_samples_from_batch`` call with legacy's arguments (the distilled solver + guidance
 1.0 when the executor runs a distilled student -- ``batching.distilled_sampling_options`` is the route's form of legacy's
 ``fixed_step_sampler_config`` branch -- the request's guidance otherwise, ``build_control_cfg_postprocess`` for the control
@@ -13,13 +13,16 @@ CFG, the inferencer's resolved seed), then the decodes: the camera views through
 over the replica partitioner, as the causal joint writer does) or ``decode_multiview_latent_per_view`` (the radar arms,
 :3822 / :4113), the LiDAR clip through ``decode_lidar``, the radar grid through ``decode_radar``. The output dataclasses are
 legacy's (:243-330) so the savers (``postprocessing/joint_sensor_outputs``) read the same fields.
+Causal camera + radar and camera + LiDAR + radar requests use the same inputs and decoders
+and generate one chunk at a time through the executor's causal radar sampler.
 """
 
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 import torch
 
@@ -27,6 +30,7 @@ from cosmos_framework.data.generator.processors.multiview import (
     decode_multiview_latent_per_view,
     resident_host_tensor,
 )
+from cosmos_framework.data.sequence_packing import SequencePlan
 from cosmos_framework.datasets.generator.multiview.surround_radar import FRONT_SENSOR_NAME
 from cosmos_framework.inference.pipelines.transfer import build_control_cfg_postprocess
 from cosmos_framework.inference.postprocessing.ar_multiview_joint_outputs import _decode_joint_outputs
@@ -66,6 +70,7 @@ class JointCamLidarGenerationOutput:
     num_video_frames_per_view: int
     lidar_frame_ids: torch.Tensor | None  # [T_lidar]
     replica_share: JointReplicaShare | None = None
+    lidar_condition_frames: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -140,6 +145,7 @@ class JointCamLidarRadarGenerationOutput:
     surround: list[SurroundRadarOutput] | None = None  # the corner radars, as the camera + radar output's
     generated_a_hat: torch.Tensor | None = None  # [T], as the camera + radar output's
     radar_scan_seconds: torch.Tensor | None = None  # [T_radar], as the camera + radar output's
+    lidar_condition_frames: list[int] = field(default_factory=list)
 
     def as_cam_lidar(self) -> JointCamLidarGenerationOutput:
         return JointCamLidarGenerationOutput(
@@ -154,6 +160,7 @@ class JointCamLidarRadarGenerationOutput:
             sample_n_views=self.sample_n_views,
             num_video_frames_per_view=self.num_video_frames_per_view,
             lidar_frame_ids=self.lidar_frame_ids,
+            lidar_condition_frames=self.lidar_condition_frames,
         )
 
     def as_cam_radar(self) -> JointCamRadarGenerationOutput:
@@ -190,8 +197,25 @@ def _pipeline(executor: Any) -> Any:
 def _generate(
     executor: Any, sample: OmniSampleArgs, data_batch: dict[str, object], *, seed: int, negative_prompt: Any
 ) -> dict[str, list[torch.Tensor]]:
-    """Legacy's ``model.generate_samples_from_batch`` call of the joint samplers: ``sampler`` / ``guidance`` from the
-    distilled branch (the route's ``distilled_sampling_options``), the request's guidance otherwise."""
+    """Dispatch joint sampling to the causal radar or bidirectional executor entry point."""
+    if sample.radar is not None and getattr(
+        getattr(_pipeline(executor), "config", None), "video_temporal_causal", False
+    ):
+        replay: Callable[..., dict[str, list[torch.Tensor]]] | None = getattr(
+            executor, "generate_causal_radar_samples_from_batch", None
+        )
+        if not callable(replay):
+            raise RuntimeError("Causal radar replay is not supported by this executor.")
+        return replay(
+            data_batch,
+            seed=seed,
+            guidance=sample.guidance,
+            num_steps=sample.num_steps,
+            shift=sample.shift,
+            shift_radar=sample.shift_radar,
+            sigma_max=sample.sigma_max,
+            has_negative_prompt=negative_prompt is not None,
+        )
     options: dict[str, Any] = dict(
         sampler=None,
         guidance=sample.guidance,
@@ -205,7 +229,8 @@ def _generate(
         has_negative_prompt=negative_prompt is not None,
         num_steps=sample.num_steps,
         shift=sample.shift,
-        # None leaves radar to rectified_flow_inference_config.shift_radar (itself None by default: shared grid).
+        # Bidirectional only: None uses rectified_flow_inference_config.shift_radar, or the shared grid if unset.
+        # Causal radar uses the request field directly and defaults to the shared grid.
         # A camera + LiDAR request carries no radar: request admission refuses shift_radar without a radar hint, and the executor
         # refuses a radar shift without radar, so it is not sent.
         radar_shift=sample.shift_radar if sample.radar is not None else None,
@@ -550,6 +575,8 @@ def generate_joint_cam_lidar_sample(
         device=device,
         optimize_raw_pixel_memory=multiview.optimize_raw_pixel_memory,
     )
+    (plan,) = cast("list[SequencePlan]", data_batch["sequence_plan"])
+    lidar_condition_frames = list(plan.condition_frame_indexes_lidar)
     # The batch holds its own padded copies now; drop the per-view clips through sampling and decode.
     sample_n_views = len(camera.camera_controls)
     num_camera_frames, output_camera_frames = camera.num_camera_frames, camera.output_camera_frames
@@ -620,6 +647,7 @@ def generate_joint_cam_lidar_sample(
         num_video_frames_per_view=output_camera_frames,
         lidar_frame_ids=lidar_frame_ids,
         replica_share=replica_share,
+        lidar_condition_frames=lidar_condition_frames,
     )
 
 
@@ -627,7 +655,14 @@ def generate_joint_cam_lidar_sample(
 
 
 def generate_joint_cam_radar_sample(
-    sample: OmniSampleArgs, executor: Any, *, per_view_captions: bool, seed: int, device: Any = "cuda"
+    sample: OmniSampleArgs,
+    executor: Any,
+    *,
+    per_view_captions: bool,
+    seed: int,
+    device: Any = "cuda",
+    check_prompt: Callable[[str | list[str]], None] | None = None,
+    sync_preparation: Callable[[], Any] = contextlib.nullcontext,
 ) -> JointCamRadarGenerationOutput:
     """Generate camera clips and radar BEV scans from WSM + HD-map controls."""
     if not sample.is_joint_cam_radar_transfer:
@@ -636,74 +671,83 @@ def generate_joint_cam_radar_sample(
     multiview, radar = sample.multiview, sample.radar
     assert multiview is not None and radar is not None
     partitioner = getattr(pipeline, "replica_partitioner", None)
-    camera = joint.prepare_joint_camera_side(
-        sample, pipeline, per_view_captions=per_view_captions, mode_name="camera+radar", partitioner=partitioner
-    )
-    sample = camera.sample
-
-    radar_fps = float(joint._read(getattr(pipeline, "config", None), "radar_fps") or joint.JOINT_DEFAULT_RADAR_FPS)
-    # The radar window follows the frames the caller keeps, not the VAE-padded count: padded frames are not generated
-    # output, so scans falling in them belong to no camera frame.
-    radar_control_path, radar_control, radar_frame_ids, doppler_ambiguity = joint.load_joint_radar_control(
-        pipeline, radar, **_radar_window_kwargs(camera)
-    )
-    log.info(
-        f"Loaded joint controls: {len(camera.camera_controls)} camera views "
-        f"{[tuple(clip.shape) for clip in camera.camera_controls]} and "
-        f"radar {tuple(radar_control.shape)} from {radar_control_path}"
-    )
-    prompt, negative_prompt = joint.joint_prompt(
-        sample, pipeline, camera, control_emphasis=joint.JOINT_CAM_RADAR_CONTROL_EMPHASIS, device=device
-    )
-    log.info(f"[joint cam+radar] final user prompt: {prompt}")
-    radar_names = joint.generated_radar_sensors(radar)
-    if not joint.measured_front_scan_times(sample):  # measured times place the scans: no one-frame lag limit
-        _check_front_radar_window(camera, radar_frame_ids, radar_names)
-    surround_clips = _surround_clips(sample, camera, radar_names)
-    front_scan_seconds, first_camera_frame_id = _front_scan_seconds(sample, camera)
-
-    data_batch = joint.build_joint_cam_radar_batch(
-        camera_control=camera.camera_controls,
-        camera_conditions=camera.camera_conditions,
-        camera_geometry=camera.camera_geometry,
-        camera_view_ids=joint.joint_camera_view_ids(sample, pipeline, mode_name="camera+radar"),
-        radar_control=radar_control,
-        radar_frame_ids=radar_frame_ids,
-        radar_doppler_ambiguity=doppler_ambiguity,
-        radar_attends_captions=radar.attends_captions,
-        surround_clips=surround_clips,
-        radar_sensors=radar_names if surround_clips else None,
-        front_scan_seconds=front_scan_seconds,
-        first_camera_frame_id=first_camera_frame_id,
-        num_camera_frames=camera.num_camera_frames,
-        camera_height=camera.camera_height,
-        camera_width=camera.camera_width,
-        camera_fps=camera.camera_fps,
-        prompt_key=pipeline.input_caption_key,
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        condition_frame_indexes_vision=sample.condition_frame_indexes_vision,
-        condition_view_indexes_vision=camera.condition_view_indexes_vision,
-        control_weight=joint.wsm_control_weight(sample),
-        device=device,
-        optimize_raw_pixel_memory=multiview.optimize_raw_pixel_memory,
-    )
-    sample_n_views = len(camera.camera_controls)
-    num_camera_frames, output_camera_frames = camera.num_camera_frames, camera.output_camera_frames
-    # RGB-to-sensor: the given cameras, taken from the batch before sampling (optimize_raw_pixel_memory releases them
-    # after the VAE encode).
-    given_video = (
-        _given_camera_video(
-            data_batch,
-            sample_n_views=sample_n_views,
-            num_camera_frames=num_camera_frames,
-            output_camera_frames=output_camera_frames,
+    with sync_preparation():
+        camera = joint.prepare_joint_camera_side(
+            sample,
+            pipeline,
+            per_view_captions=per_view_captions,
+            mode_name="camera+radar",
+            partitioner=partitioner,
+            sync_before_media=sync_preparation,
         )
-        if _camera_given(sample)
-        else None
-    )
-    camera_height, camera_width, camera_fps = camera.camera_height, camera.camera_width, camera.camera_fps
-    del camera
+        sample = camera.sample
+
+        radar_fps = float(joint._read(getattr(pipeline, "config", None), "radar_fps") or joint.JOINT_DEFAULT_RADAR_FPS)
+        # The radar window follows the frames the caller keeps, not the VAE-padded count: padded frames are not generated
+        # output, so scans falling in them belong to no camera frame.
+        radar_control_path, radar_control, radar_frame_ids, doppler_ambiguity = joint.load_joint_radar_control(
+            pipeline, radar, **_radar_window_kwargs(camera)
+        )
+        log.info(
+            f"Loaded joint controls: {len(camera.camera_controls)} camera views "
+            f"{[tuple(clip.shape) for clip in camera.camera_controls]} and "
+            f"radar {tuple(radar_control.shape)} from {radar_control_path}"
+        )
+        prompt, negative_prompt = joint.joint_prompt(
+            sample, pipeline, camera, control_emphasis=joint.JOINT_CAM_RADAR_CONTROL_EMPHASIS, device=device
+        )
+        radar_names = joint.generated_radar_sensors(radar)
+        if not joint.measured_front_scan_times(sample):  # measured times place the scans: no one-frame lag limit
+            _check_front_radar_window(camera, radar_frame_ids, radar_names)
+        surround_clips = _surround_clips(sample, camera, radar_names)
+        front_scan_seconds, first_camera_frame_id = _front_scan_seconds(sample, camera)
+
+        data_batch = joint.build_joint_cam_radar_batch(
+            camera_control=camera.camera_controls,
+            camera_conditions=camera.camera_conditions,
+            camera_geometry=camera.camera_geometry,
+            camera_view_ids=joint.joint_camera_view_ids(sample, pipeline, mode_name="camera+radar"),
+            radar_control=radar_control,
+            radar_frame_ids=radar_frame_ids,
+            radar_doppler_ambiguity=doppler_ambiguity,
+            radar_attends_captions=radar.attends_captions,
+            surround_clips=surround_clips,
+            radar_sensors=radar_names if surround_clips else None,
+            front_scan_seconds=front_scan_seconds,
+            first_camera_frame_id=first_camera_frame_id,
+            num_camera_frames=camera.num_camera_frames,
+            camera_height=camera.camera_height,
+            camera_width=camera.camera_width,
+            camera_fps=camera.camera_fps,
+            prompt_key=pipeline.input_caption_key,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            condition_frame_indexes_vision=sample.condition_frame_indexes_vision,
+            condition_view_indexes_vision=camera.condition_view_indexes_vision,
+            control_weight=joint.wsm_control_weight(sample),
+            device=device,
+            optimize_raw_pixel_memory=multiview.optimize_raw_pixel_memory,
+        )
+        sample_n_views = len(camera.camera_controls)
+        num_camera_frames, output_camera_frames = camera.num_camera_frames, camera.output_camera_frames
+        # RGB-to-sensor: the given cameras, taken from the batch before sampling (optimize_raw_pixel_memory releases them
+        # after the VAE encode).
+        given_video = (
+            _given_camera_video(
+                data_batch,
+                sample_n_views=sample_n_views,
+                num_camera_frames=num_camera_frames,
+                output_camera_frames=output_camera_frames,
+            )
+            if _camera_given(sample)
+            else None
+        )
+        camera_height, camera_width, camera_fps = camera.camera_height, camera.camera_width, camera.camera_fps
+        del camera
+
+    if check_prompt is not None:
+        check_prompt(prompt)
+    log.info(f"[joint cam+radar] final user prompt: {prompt}")
 
     outputs = _generate(executor, sample, data_batch, seed=seed, negative_prompt=negative_prompt)
     radar_latents = _radar_latents(
@@ -756,7 +800,14 @@ def generate_joint_cam_radar_sample(
 
 
 def generate_joint_cam_lidar_radar_sample(
-    sample: OmniSampleArgs, executor: Any, *, per_view_captions: bool, seed: int, device: Any = "cuda"
+    sample: OmniSampleArgs,
+    executor: Any,
+    *,
+    per_view_captions: bool,
+    seed: int,
+    device: Any = "cuda",
+    check_prompt: Callable[[str | list[str]], None] | None = None,
+    sync_preparation: Callable[[], Any] = contextlib.nullcontext,
 ) -> JointCamLidarRadarGenerationOutput:
     """Generate camera clips, a LiDAR rangemap, and radar BEV scans from one sequence."""
     if not sample.is_joint_cam_lidar_radar_transfer:
@@ -767,107 +818,131 @@ def generate_joint_cam_lidar_radar_sample(
     multiview, lidar, radar = sample.multiview, sample.lidar, sample.radar
     assert multiview is not None and lidar is not None and radar is not None
     partitioner = getattr(pipeline, "replica_partitioner", None)
-    camera = joint.prepare_joint_camera_side(
-        sample, pipeline, per_view_captions=per_view_captions, mode_name="camera+LiDAR+radar", partitioner=partitioner
-    )
-    sample = camera.sample
-
-    lidar_fps = float(joint._read(getattr(pipeline, "config", None), "lidar_fps") or joint.JOINT_DEFAULT_LIDAR_FPS)
-    sweep_cap = _lidar_sweeps(camera, lidar_fps=lidar_fps)
-    lidar_control_path, lidar_control, lidar_frame_ids = joint.load_joint_lidar_control(
-        pipeline, lidar, max_frames=sweep_cap, **_lidar_window_kwargs(camera)
-    )
-    _check_lidar_window(camera, lidar_frame_ids)
-    # A source-clock request keeps every sweep inside its window; a legacy request the formula's count.
-    num_lidar_sweeps = (
-        sweep_cap
-        if sweep_cap is not None
-        else int(lidar_frame_ids.numel())
-        if lidar_frame_ids is not None
-        else joint_lidar_num_sweeps(camera.output_camera_frames, camera_fps=camera.camera_fps, lidar_fps=lidar_fps)
-    )
-    if lidar_frame_ids is not None and lidar_frame_ids.shape[0] != num_lidar_sweeps:
-        raise ValueError(
-            f"Joint LiDAR control needs {num_lidar_sweeps} sweeps but selected {lidar_frame_ids.shape[0]} source IDs"
+    with sync_preparation():
+        camera = joint.prepare_joint_camera_side(
+            sample,
+            pipeline,
+            per_view_captions=per_view_captions,
+            mode_name="camera+LiDAR+radar",
+            partitioner=partitioner,
+            sync_before_media=sync_preparation,
         )
-    lidar_condition = joint.load_joint_lidar_condition(
-        pipeline, lidar, num_lidar_sweeps=num_lidar_sweeps, control_frame_ids=lidar_frame_ids
-    )  # [3,T_prefix,H,W] or None
-    batch_lidar_frame_ids = (
-        joint_lidar_sweep_ids(num_lidar_sweeps, camera_fps=camera.camera_fps, lidar_fps=lidar_fps)
-        if lidar_frame_ids is None
-        else lidar_frame_ids
-    )
-    radar_fps = float(joint._read(getattr(pipeline, "config", None), "radar_fps") or joint.JOINT_DEFAULT_RADAR_FPS)
-    radar_control_path, radar_control, radar_frame_ids, doppler_ambiguity = joint.load_joint_radar_control(
-        pipeline, radar, **_radar_window_kwargs(camera)
-    )
-    log.info(
-        f"Loaded joint controls: {len(camera.camera_controls)} camera views "
-        f"{[tuple(clip.shape) for clip in camera.camera_controls]}, "
-        f"LiDAR {tuple(lidar_control.shape)} from {lidar_control_path}, and "
-        f"radar {tuple(radar_control.shape)} from {radar_control_path}"
-    )
-    prompt, negative_prompt = joint.joint_prompt(
-        sample, pipeline, camera, control_emphasis=joint.JOINT_CAM_LIDAR_RADAR_CONTROL_EMPHASIS, device=device
-    )
+        sample = camera.sample
+
+        lidar_fps = float(joint._read(getattr(pipeline, "config", None), "lidar_fps") or joint.JOINT_DEFAULT_LIDAR_FPS)
+        sweep_cap = _lidar_sweeps(camera, lidar_fps=lidar_fps)
+        lidar_control_path, lidar_control, lidar_frame_ids = joint.load_joint_lidar_control(
+            pipeline, lidar, max_frames=sweep_cap, **_lidar_window_kwargs(camera)
+        )
+        _check_lidar_window(camera, lidar_frame_ids)
+        # A source-clock request keeps every sweep inside its window; a legacy request the formula's count.
+        num_lidar_sweeps = (
+            sweep_cap
+            if sweep_cap is not None
+            else int(lidar_frame_ids.numel())
+            if lidar_frame_ids is not None
+            else joint_lidar_num_sweeps(camera.output_camera_frames, camera_fps=camera.camera_fps, lidar_fps=lidar_fps)
+        )
+        if lidar_frame_ids is not None and lidar_frame_ids.shape[0] != num_lidar_sweeps:
+            raise ValueError(
+                f"Joint LiDAR control needs {num_lidar_sweeps} sweeps but selected {lidar_frame_ids.shape[0]} source IDs"
+            )
+        lidar_condition = joint.load_joint_lidar_condition(
+            pipeline, lidar, num_lidar_sweeps=num_lidar_sweeps, control_frame_ids=lidar_frame_ids
+        )  # [3,T_prefix,H,W] or None
+        if sample.num_lidar_condition_frames:
+            from cosmos_framework.inference.preprocessing import lidar_prefix
+
+            if num_lidar_sweeps <= 1:
+                raise ValueError("LiDAR prefix conditioning must leave at least one sweep to generate.")
+            assert sample.lidar_condition_path is not None
+            lidar_condition = lidar_prefix.prepared_lidar_condition(
+                sample.lidar_condition_path, range_projection=joint.joint_lidar_range_projection(pipeline)
+            )
+            if lidar_condition.shape != lidar_control[:, :1].shape or not torch.isfinite(lidar_condition).all():
+                raise ValueError(
+                    "LiDAR prefix must be a finite sweep with the same channels and spatial shape as control."
+                )
+        batch_lidar_frame_ids = (
+            joint_lidar_sweep_ids(num_lidar_sweeps, camera_fps=camera.camera_fps, lidar_fps=lidar_fps)
+            if lidar_frame_ids is None
+            else lidar_frame_ids
+        )
+        radar_fps = float(joint._read(getattr(pipeline, "config", None), "radar_fps") or joint.JOINT_DEFAULT_RADAR_FPS)
+        radar_control_path, radar_control, radar_frame_ids, doppler_ambiguity = joint.load_joint_radar_control(
+            pipeline, radar, **_radar_window_kwargs(camera)
+        )
+        log.info(
+            f"Loaded joint controls: {len(camera.camera_controls)} camera views "
+            f"{[tuple(clip.shape) for clip in camera.camera_controls]}, "
+            f"LiDAR {tuple(lidar_control.shape)} from {lidar_control_path}, and "
+            f"radar {tuple(radar_control.shape)} from {radar_control_path}"
+        )
+        prompt, negative_prompt = joint.joint_prompt(
+            sample, pipeline, camera, control_emphasis=joint.JOINT_CAM_LIDAR_RADAR_CONTROL_EMPHASIS, device=device
+        )
+        if getattr(camera, "source_frame_ids", None) is not None:
+            # Only the source clock pairs sweep and scan ids by frame; legacy requests keep reading each archive from its start.
+            joint.check_joint_clip_identity(lidar.control_path, radar)
+        radar_names = joint.generated_radar_sensors(radar)
+        if not joint.measured_front_scan_times(sample):  # measured times place the scans: no one-frame lag limit
+            _check_front_radar_window(camera, radar_frame_ids, radar_names)
+        surround_clips = _surround_clips(sample, camera, radar_names)
+        front_scan_seconds, first_camera_frame_id = _front_scan_seconds(sample, camera)
+
+        data_batch = joint.build_joint_cam_lidar_radar_batch(
+            camera_control=camera.camera_controls,
+            camera_conditions=camera.camera_conditions,
+            camera_geometry=camera.camera_geometry,
+            camera_view_ids=joint.joint_camera_view_ids(sample, pipeline, mode_name="camera+LiDAR+radar"),
+            lidar_control=lidar_control,
+            lidar_condition=lidar_condition,
+            lidar_frame_ids=batch_lidar_frame_ids,
+            radar_control=radar_control,
+            radar_frame_ids=radar_frame_ids,
+            radar_doppler_ambiguity=doppler_ambiguity,
+            radar_attends_captions=radar.attends_captions,
+            surround_clips=surround_clips,
+            radar_sensors=radar_names if surround_clips else None,
+            front_scan_seconds=front_scan_seconds,
+            first_camera_frame_id=first_camera_frame_id,
+            num_camera_frames=camera.num_camera_frames,
+            num_lidar_sweeps=num_lidar_sweeps,
+            camera_height=camera.camera_height,
+            camera_width=camera.camera_width,
+            camera_fps=camera.camera_fps,
+            prompt_key=pipeline.input_caption_key,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            condition_frame_indexes_vision=sample.condition_frame_indexes_vision,
+            condition_view_indexes_vision=camera.condition_view_indexes_vision,
+            control_weight=joint.wsm_control_weight(sample),
+            device=device,
+            optimize_raw_pixel_memory=multiview.optimize_raw_pixel_memory,
+        )
+        sample_n_views = len(camera.camera_controls)
+        num_camera_frames, output_camera_frames = camera.num_camera_frames, camera.output_camera_frames
+        # RGB-to-sensor: the given cameras, taken from the batch before sampling (optimize_raw_pixel_memory releases them
+        # after the VAE encode).
+        given_video = (
+            _given_camera_video(
+                data_batch,
+                sample_n_views=sample_n_views,
+                num_camera_frames=num_camera_frames,
+                output_camera_frames=output_camera_frames,
+            )
+            if _camera_given(sample)
+            else None
+        )
+        camera_height, camera_width, camera_fps = camera.camera_height, camera.camera_width, camera.camera_fps
+        del camera
+
+    if check_prompt is not None:
+        check_prompt(prompt)
     log.info(f"[joint cam+lidar+radar] final user prompt: {prompt}")
-    if getattr(camera, "source_frame_ids", None) is not None:
-        # Only the source clock pairs sweep and scan ids by frame; legacy requests keep reading each archive from its start.
-        joint.check_joint_clip_identity(lidar.control_path, radar)
-    radar_names = joint.generated_radar_sensors(radar)
-    if not joint.measured_front_scan_times(sample):  # measured times place the scans: no one-frame lag limit
-        _check_front_radar_window(camera, radar_frame_ids, radar_names)
-    surround_clips = _surround_clips(sample, camera, radar_names)
-    front_scan_seconds, first_camera_frame_id = _front_scan_seconds(sample, camera)
 
-    data_batch = joint.build_joint_cam_lidar_radar_batch(
-        camera_control=camera.camera_controls,
-        camera_conditions=camera.camera_conditions,
-        camera_geometry=camera.camera_geometry,
-        camera_view_ids=joint.joint_camera_view_ids(sample, pipeline, mode_name="camera+LiDAR+radar"),
-        lidar_control=lidar_control,
-        lidar_condition=lidar_condition,
-        lidar_frame_ids=batch_lidar_frame_ids,
-        radar_control=radar_control,
-        radar_frame_ids=radar_frame_ids,
-        radar_doppler_ambiguity=doppler_ambiguity,
-        radar_attends_captions=radar.attends_captions,
-        surround_clips=surround_clips,
-        radar_sensors=radar_names if surround_clips else None,
-        front_scan_seconds=front_scan_seconds,
-        first_camera_frame_id=first_camera_frame_id,
-        num_camera_frames=camera.num_camera_frames,
-        num_lidar_sweeps=num_lidar_sweeps,
-        camera_height=camera.camera_height,
-        camera_width=camera.camera_width,
-        camera_fps=camera.camera_fps,
-        prompt_key=pipeline.input_caption_key,
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        condition_frame_indexes_vision=sample.condition_frame_indexes_vision,
-        condition_view_indexes_vision=camera.condition_view_indexes_vision,
-        control_weight=joint.wsm_control_weight(sample),
-        device=device,
-        optimize_raw_pixel_memory=multiview.optimize_raw_pixel_memory,
-    )
-    sample_n_views = len(camera.camera_controls)
-    num_camera_frames, output_camera_frames = camera.num_camera_frames, camera.output_camera_frames
-    # RGB-to-sensor: the given cameras, taken from the batch before sampling (optimize_raw_pixel_memory releases them
-    # after the VAE encode).
-    given_video = (
-        _given_camera_video(
-            data_batch,
-            sample_n_views=sample_n_views,
-            num_camera_frames=num_camera_frames,
-            output_camera_frames=output_camera_frames,
-        )
-        if _camera_given(sample)
-        else None
-    )
-    camera_height, camera_width, camera_fps = camera.camera_height, camera.camera_width, camera.camera_fps
-    del camera
-
+    (plan,) = cast("list[SequencePlan]", data_batch["sequence_plan"])
+    lidar_condition_frames = list(plan.condition_frame_indexes_lidar)
     outputs = _generate(executor, sample, data_batch, seed=seed, negative_prompt=negative_prompt)
     lidar_latent = _latent(outputs, "lidar", mode_name="camera+LiDAR+radar")
     radar_latents = _radar_latents(
@@ -912,6 +987,7 @@ def generate_joint_cam_lidar_radar_sample(
         sample_n_views=sample_n_views,
         num_video_frames_per_view=output_camera_frames,
         lidar_frame_ids=lidar_frame_ids,
+        lidar_condition_frames=lidar_condition_frames,
         radar_frame_ids=radar_frame_ids.cpu(),
         doppler_ambiguity=None if doppler_ambiguity is None else doppler_ambiguity.cpu(),
         radar_latent=_kpi_latent(radar, radar_latent),
@@ -922,12 +998,25 @@ def generate_joint_cam_lidar_radar_sample(
 
 
 def generate_joint_sensor_sample(
-    sample: OmniSampleArgs, executor: Any, *, per_view_captions: bool, seed: int, device: Any = "cuda"
+    sample: OmniSampleArgs,
+    executor: Any,
+    *,
+    per_view_captions: bool,
+    seed: int,
+    device: Any = "cuda",
+    check_prompt: Callable[[str | list[str]], None] | None = None,
+    sync_preparation: Callable[[], Any] = contextlib.nullcontext,
 ) -> JointSensorOutput:
     """Legacy's dispatch order (``inference.py:3999-4024``): tri-sensor, then camera+LiDAR, then camera+radar."""
     if sample.is_joint_cam_lidar_radar_transfer:
         return generate_joint_cam_lidar_radar_sample(
-            sample, executor, per_view_captions=per_view_captions, seed=seed, device=device
+            sample,
+            executor,
+            per_view_captions=per_view_captions,
+            seed=seed,
+            device=device,
+            check_prompt=check_prompt,
+            sync_preparation=sync_preparation,
         )
     if sample.is_joint_cam_lidar_transfer:
         return generate_joint_cam_lidar_sample(
@@ -935,6 +1024,12 @@ def generate_joint_sensor_sample(
         )
     if sample.is_joint_cam_radar_transfer:
         return generate_joint_cam_radar_sample(
-            sample, executor, per_view_captions=per_view_captions, seed=seed, device=device
+            sample,
+            executor,
+            per_view_captions=per_view_captions,
+            seed=seed,
+            device=device,
+            check_prompt=check_prompt,
+            sync_preparation=sync_preparation,
         )
     raise ValueError("generate_joint_sensor_sample requires a joint camera + range-sensor transfer request")

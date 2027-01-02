@@ -16,16 +16,18 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
+from cosmos_framework.posttrain.roles.rollout.serving import tq_export
 from cosmos_framework.posttrain.roles.rollout.serving.media import RenderedPrompt
 from cosmos_framework.posttrain.roles.rollout.serving.protocols import NormalizedRequest, normalize_request
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import EvidenceError, Session, reply_parts, same_request
 from cosmos_framework.posttrain.roles.rollout.serving.tito import PreparedPrompt
-from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
+from cosmos_framework.posttrain.roles.rollout.serving.types import DIRECT_AGENT, SINGLE_TURN_AGENT, JsonObject
 from cosmos_framework.posttrain.tests.helpers.agent_session import admitted_spans
 from cosmos_framework.posttrain.tests.helpers.agent_trace import (
     ALL_PARTS,
@@ -33,6 +35,7 @@ from cosmos_framework.posttrain.tests.helpers.agent_trace import (
     validate_trace,
 )
 from cosmos_framework.posttrain.tests.helpers.byte_family import QwenBytes
+from cosmos_framework.posttrain.tests.helpers.trajectory_handover import handover_session
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -111,7 +114,9 @@ def _generate(
             refused=refused,
             weight_version_spans=admitted_spans(session, len(output)),
             # The client stream the proxy keeps for a replay: its request, reply and one item per reply part.
-            stream=SimpleNamespace(request=request, message=reply, items=reply_parts(reply)),
+            stream=SimpleNamespace(
+                request=request, message=reply, items=reply_parts(reply), recovered_tool_error=False
+            ),
         )
     finally:
         session.release_request(task)
@@ -512,3 +517,68 @@ def test_identical_prompts_and_retries_stay_isolated_across_origins(tmp_path: Pa
 
     with patch("cosmos_framework.posttrain.roles.rollout.serving.tito.render", _render):
         asyncio.run(run())
+
+
+def test_direct_tq_keeps_sampled_failure_inputs_without_wire_chunks() -> None:
+    async def run() -> None:
+        session = handover_session(
+            {"task_id": "trial", "purpose": "training", "tq_collection": "group", "agent": DIRECT_AGENT}
+        )
+        prepared = session.tito.prepare_single_turn(cast(JsonObject, TASK), [5, 6, 7])
+        _generate(session, prepared, PARTIAL, {"role": "assistant", "content": ""}, "ReadError: stopped")
+        assert not session.chunks
+        outcomes = session.summary()["request_outcomes"]
+        assert isinstance(outcomes, list) and isinstance(outcomes[0], dict)
+        size = outcomes[0]["wire_bytes"]
+        assert isinstance(size, int) and size > 0
+        await session.seal()
+        with patch.object(tq_export, "publish", return_value="sp://test") as pub:
+            await session.publish_tq(("rl",))
+            assert pub.call_args.args[2][prepared.request_id]["token_ids"] == list(prepared.token_ids)
+        await session.release()
+
+    asyncio.run(run())
+
+
+def test_inline_sample_returns_only_checked_prompt_ids() -> None:
+    for echo in ([5, 6, 7], [], [5, 6, 8]):
+        session = handover_session(
+            {
+                "task_id": "draw",
+                "agent": SINGLE_TURN_AGENT,
+                "purpose": "training",
+                "sample_index": 0,
+                "resource_identity": "test",
+                "weight_version": 1,
+                "prepared_prompt_id": "prepared",
+            }
+        )
+        prepared = session.tito.prepare_single_turn(cast(JsonObject, TASK), [5, 6, 7])
+        rid = prepared.request_id
+        session.begin(prepared, prepared.chat, _request(prepared.chat))
+        session.requests[rid]["effective_sampling"] = {}
+        chunk = _chunk(prepared, FIRST_OUTPUT, True)
+        if echo:
+            chunk["prompt_token_ids"] = echo
+        else:
+            del chunk["prompt_token_ids"]
+        session.chunk(rid, chunk)
+
+        def finish() -> None:
+            session.finish(
+                prepared,
+                list(FIRST_OUTPUT),
+                [-0.5] * len(FIRST_OUTPUT),
+                dict(FIRST_REPLY),
+                "id",
+                "stop",
+                weight_version_spans=admitted_spans(session, len(FIRST_OUTPUT)),
+            )
+
+        if echo and echo != list(prepared.token_ids):
+            with pytest.raises(EvidenceError, match="prefix differs"):
+                finish()
+        else:
+            finish()
+            assert session.single_turn_sample(rid, {})["prompt_token_ids"] == echo
+        asyncio.run(session.release())

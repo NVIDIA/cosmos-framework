@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -25,6 +26,35 @@ class RefusedOutput(ValueError):
     are not a JSON object); the proxy refuses the generation, which stays a trainable failure."""
 
 
+def _sanitize_tool_name(name: str, declared: set[str], *, prefix: str = "_undeclared_") -> str:
+    """Prefix an undeclared or malformed tool name so handlers (including permissive or dormant ones) never
+    dispatch it onto any declared tool, and avoid collisions with any declared tool name."""
+    cleaned = re.sub(r"[\s<>]+", "_", name) or "tool"
+    candidate = f"{prefix}{cleaned}"[:128]
+    suffix = 1
+    while candidate in declared:
+        suffix += 1
+        candidate = f"{prefix}{suffix}_{cleaned}"[:128]
+    return candidate
+
+
+_XML_RESERVED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"<\s*parameter\s*="), "[parameter="),
+    (re.compile(r"<\s*/\s*parameter\s*>"), "[/parameter]"),
+    (re.compile(r"<\s*function\s*="), "[function:"),
+    (re.compile(r"<\s*/\s*function\s*>"), "[/function]"),
+    (re.compile(r"function="), "function:"),
+    (re.compile(r"/function>"), "/function]"),
+)
+
+
+def _sanitize_xml_reserved(raw: str) -> str:
+    out = raw
+    for pat, repl in _XML_RESERVED_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
 @dataclass
 class _Item:
     kind: str
@@ -35,6 +65,7 @@ class _Item:
     call_id: str = ""
     binding: ToolBinding | None = None
     signature: str = field(default_factory=lambda: uuid.uuid4().hex)
+    held: bool = False
 
 
 class ProtocolStream:
@@ -46,8 +77,9 @@ class ProtocolStream:
     ``replay`` re-sends a finished reply, or its items a retry lacks, with its own identities.
     """
 
-    def __init__(self, request: NormalizedRequest) -> None:
+    def __init__(self, request: NormalizedRequest, *, recover_tool_errors: bool = False) -> None:
         self.request = request
+        self.recover_tool_errors = recover_tool_errors
         self.model = _string(request.chat["model"], "model")
         prefix = {"responses": "resp_", "anthropic": "msg_", "chat": "chatcmpl-"}[request.protocol]
         self.response_id = prefix + uuid.uuid4().hex
@@ -57,7 +89,13 @@ class ProtocolStream:
         self.sequence = 0
         self.closed = False
         self.errored = False
+        self.recovered_tool_error = False
+        self._holding = False
+        self._deferred: list[tuple] = []
         self.response: JsonObject | None = None
+
+    def _declared_tool_names(self) -> set[str]:
+        return {b.name for b in self.request.tool_bindings} | {b.client_name for b in self.request.tool_bindings}
 
     def _event(self, name: str | None, payload: JsonObject) -> bytes:
         if self.request.protocol == "responses":
@@ -150,7 +188,9 @@ class ProtocolStream:
         }
         if binding.namespace:
             result["namespace"] = binding.namespace
-        result["input" if binding.custom else "arguments"] = item.text if binding.custom else item.arguments
+        result["input" if binding.custom else "arguments"] = (
+            (item.text if binding.custom else item.arguments) if completed else ""
+        )
         return result
 
     def _anthropic_block(self, item: _Item, *, completed: bool) -> JsonObject:
@@ -205,6 +245,31 @@ class ProtocolStream:
             )
         return events
 
+    def _emit_text_delta(self, item: _Item, text: str) -> bytes:
+        kind = item.kind
+        if self.request.protocol == "chat":
+            return self._event(None, self._chat({"reasoning" if kind == "reasoning" else "content": text}))
+        if self.request.protocol == "anthropic":
+            return self._event(
+                "content_block_delta",
+                {
+                    "index": item.index,
+                    "delta": {
+                        "type": "thinking_delta" if kind == "reasoning" else "text_delta",
+                        "thinking" if kind == "reasoning" else "text": text,
+                    },
+                },
+            )
+        return self._event(
+            "response.reasoning_summary_text.delta" if kind == "reasoning" else "response.output_text.delta",
+            {
+                "item_id": item.id,
+                "output_index": item.index,
+                "summary_index" if kind == "reasoning" else "content_index": 0,
+                "delta": text,
+            },
+        )
+
     def _text(self, kind: str, text: str) -> list[bytes]:
         if not text:
             return []
@@ -212,36 +277,16 @@ class ProtocolStream:
         if not self.items or self.items[-1].kind != kind:
             item = _Item(kind, len(self.items))
             self.items.append(item)
-            events.extend(self._open(item))
+            if self._holding:
+                self._deferred.append(("open", item))
+            else:
+                events.extend(self._open(item))
         item = self.items[-1]
         item.text += text
-        if self.request.protocol == "chat":
-            events.append(self._event(None, self._chat({"reasoning" if kind == "reasoning" else "content": text})))
-        elif self.request.protocol == "anthropic":
-            events.append(
-                self._event(
-                    "content_block_delta",
-                    {
-                        "index": item.index,
-                        "delta": {
-                            "type": "thinking_delta" if kind == "reasoning" else "text_delta",
-                            "thinking" if kind == "reasoning" else "text": text,
-                        },
-                    },
-                )
-            )
+        if self._holding:
+            self._deferred.append(("text", item, text))
         else:
-            events.append(
-                self._event(
-                    "response.reasoning_summary_text.delta" if kind == "reasoning" else "response.output_text.delta",
-                    {
-                        "item_id": item.id,
-                        "output_index": item.index,
-                        "summary_index" if kind == "reasoning" else "content_index": 0,
-                        "delta": text,
-                    },
-                )
-            )
+            events.append(self._emit_text_delta(item, text))
         return events
 
     def _custom_delta(self, item: _Item) -> str:
@@ -277,23 +322,79 @@ class ProtocolStream:
                 name = _string(fn.get("name"), "delta.tool_calls[].function.name")
                 binding = next((b for b in self.request.tool_bindings if b.name == name), None)
                 if binding is None:
-                    raise RefusedOutput(f"model emitted undeclared tool {name!r}")
+                    if not self.recover_tool_errors:
+                        raise RefusedOutput(f"model emitted undeclared tool {name!r}")
+                    safe_name = _sanitize_tool_name(name, self._declared_tool_names(), prefix="_undeclared_")
+                    binding = ToolBinding(name=safe_name, client_name=safe_name, custom=False)
+                    self.recovered_tool_error = True
                 item = _Item(
                     "tool",
                     len(self.items),
                     call_id=_string(call.get("id", "call_" + uuid.uuid4().hex), "tool.id"),
                     binding=binding,
+                    held=self.recover_tool_errors and not binding.custom,
                 )
                 self.items.append(item)
                 self.tools[index] = item
-                events.extend(self._open(item))
+                if item.held:
+                    self._holding = True
+                    self._deferred.append(("tool", index))
+                elif self._holding:
+                    self._deferred.append(("open", item))
+                else:
+                    events.extend(self._open(item))
             arguments = _string(fn.get("arguments", ""), "delta.tool.arguments")
-            events.extend(self._tool_delta(index, arguments, first))
+            item = self.tools[index]
+            if item.held:
+                item.arguments += arguments
+            elif self._holding:
+                # Preserve immediate custom-tool prefix-change refusal during feed(), while deferring wire emission
+                # so Responses output_index and sequence_number ordering stays identical to arrival and replay order.
+                item.arguments += arguments
+                assert item.binding is not None
+                if item.binding.custom:
+                    fragment = self._custom_delta(item)
+                    if fragment:
+                        self._deferred.append(("custom_delta", item, fragment))
+                else:
+                    self._deferred.append(("tool_delta", index, arguments, first))
+            else:
+                events.extend(self._tool_delta(index, arguments, first))
+        return events
+
+    def _flush_deferred(self) -> list[bytes]:
+        events: list[bytes] = []
+        for op in self._deferred:
+            kind = op[0]
+            if kind == "open":
+                events.extend(self._open(op[1]))
+            elif kind == "text":
+                events.append(self._emit_text_delta(op[1], op[2]))
+            elif kind == "tool":
+                index = op[1]
+                item = self.tools[index]
+                events.extend(self._open(item))
+                events.extend(self._emit_tool_delta(index, item.arguments, first=True))
+            elif kind == "custom_delta":
+                item, fragment = op[1], op[2]
+                events.append(
+                    self._event(
+                        "response.custom_tool_call_input.delta",
+                        {"item_id": item.id, "output_index": item.index, "delta": fragment},
+                    )
+                )
+            elif kind == "tool_delta":
+                events.extend(self._emit_tool_delta(op[1], op[2], op[3]))
+        self._deferred.clear()
+        self._holding = False
         return events
 
     def _tool_delta(self, index: int, arguments: str, first: bool) -> list[bytes]:
+        self.tools[index].arguments += arguments
+        return self._emit_tool_delta(index, arguments, first)
+
+    def _emit_tool_delta(self, index: int, arguments: str, first: bool) -> list[bytes]:
         item = self.tools[index]
-        item.arguments += arguments
         binding = item.binding
         assert binding is not None
         if self.request.protocol == "chat":
@@ -383,18 +484,37 @@ class ProtocolStream:
             raise ValueError(f"generation did not complete normally: {finish_reason}")
         # A length terminal owns exact partial evidence, but does not claim a complete tool call.
         incomplete_tools = set()
+        declared: set[str] | None = None
         for item in self.tools.values():
             arguments = tool_arguments(item.arguments)
             if arguments is None:
                 if finish_reason != "length":
-                    raise RefusedOutput("complete tool arguments must be a JSON object")
-                incomplete_tools.add(item.index)
-                continue
+                    if self.recover_tool_errors and not (item.binding is not None and item.binding.custom):
+                        item.arguments = json.dumps(
+                            {"_malformed_arguments": _sanitize_xml_reserved(item.arguments)}, ensure_ascii=False
+                        )
+                        arguments = tool_arguments(item.arguments)
+                        if declared is None:
+                            declared = self._declared_tool_names()
+                        if (
+                            item.binding is None
+                            or item.binding.name in declared
+                            or item.binding.client_name in declared
+                        ):
+                            raw_name = item.binding.client_name if item.binding is not None else "tool"
+                            safe_name = _sanitize_tool_name(raw_name, declared, prefix="_malformed_")
+                            item.binding = ToolBinding(name=safe_name, client_name=safe_name, custom=False)
+                        self.recovered_tool_error = True
+                    else:
+                        raise RefusedOutput("complete tool arguments must be a JSON object")
+                else:
+                    incomplete_tools.add(item.index)
+                    continue
             if item.binding is not None and item.binding.custom:
                 text = _string(arguments.get("input"), "custom_tool.input")
                 if text != item.text:
                     raise RefusedOutput("custom tool stream differs from final input")
-        events: list[bytes] = []
+        events = self._flush_deferred()
         has_tools = bool(self.tools)
         reason = "length" if finish_reason == "length" else "tool_calls" if has_tools else "stop"
         usage: JsonObject = {

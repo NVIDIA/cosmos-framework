@@ -352,7 +352,7 @@ def test_independent_action_refusal_is_agreed_across_fsdp_shard_ranks(tmp_path: 
     wam, forward_dynamics = (json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2))
     assert wam["outcome"].startswith("ValueError: Independent action inference requires an explicit shift_action")
     assert forward_dynamics["outcome"].startswith(
-        "ValueError: Independent action inference was refused on another FSDP shard rank"
+        "ValueError: The action schedule was refused on another rank that shares this request's forward collectives"
     ), forward_dynamics["outcome"]
     # Both refuse before the denoiser runs, and well inside the 15 s process-group timeout (no stall).
     assert wam["forwards"] == forward_dynamics["forwards"] == 0

@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
+import ssl
 import tarfile
 import tempfile
 import time
@@ -14,10 +16,12 @@ import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from functools import lru_cache
 from http.client import HTTPResponse
 from pathlib import Path
 
 from cosmos_framework.posttrain.roles.rollout.serving.types import (
+    DIRECT_GROUPS,
     SINGLE_TURN_PROMPTS,
     SINGLE_TURN_SIBLINGS_HEADER,
     JsonObject,
@@ -26,8 +30,13 @@ from cosmos_framework.posttrain.roles.rollout.serving.types import (
 # A trajectory fetch streams every selected part; requests/segments of a long Terminus-2 session
 # are gigabytes. Fetch, and release waiting behind a fetch that holds the session lock, use this
 # per-read bound.
-TRAJECTORY_TIMEOUT_SECONDS = 3600
+TRAJECTORY_TIMEOUT_SECONDS = 300
 USER_AGENT = "posttrain-agent/1"
+
+
+@lru_cache(maxsize=1)
+def _registration_tls() -> ssl.SSLContext:
+    return ssl.create_default_context()
 
 
 class SessionClient:
@@ -52,6 +61,7 @@ class SessionClient:
         # A registration may first wait for publication, then upload/prepare on its assigned renderer.
         # The proxy bounds each stage separately. Leave time for its final HTTP response.
         self.registration_timeout = 2 * self.request_timeout + 30
+        self._registered_identity: dict | None = None
         self._token = Path(admin_token_file or os.environ["POSTTRAIN_ADMIN_TOKEN_FILE"]).read_text().strip()
         if not self._token:
             raise ValueError("POSTTRAIN_ADMIN_TOKEN_FILE is empty")
@@ -65,7 +75,16 @@ class SessionClient:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
 
+    def bind_trial_identity(self, identity: dict) -> None:
+        """Bind only the immutable portion of a Harbor registration to its dedicated client."""
+        if not isinstance(identity, dict) or not identity:
+            raise ValueError("Proxy returned an invalid backend identity")
+        self._registered_identity = copy.deepcopy(identity)
+
     def backend_identity(self) -> dict:
+        if self._registered_identity is not None:
+            # An external adapter can customize its copy without changing later validations.
+            return copy.deepcopy(self._registered_identity)
         health = self._health(30)
         if health.get("status") != "ok" or not isinstance(health.get("identity"), dict):
             raise ValueError("Proxy did not publish a ready backend identity")
@@ -149,15 +168,35 @@ class SessionClient:
             error.msg = f"{error.msg}; {method} {prefix}{path}: {detail}"
             raise
 
+    async def registration_request(self, path: str, payload: dict, *, timeout: float) -> dict:
+        """Open or confirm a provisional Harbor session, closing the socket on cancellation."""
+        import httpx
+
+        # A cancelled POST must close its socket even when the proxy is waiting
+        # for a weight publication. Never automatically retry a session creation.
+        headers = {"Authorization": f"Bearer {self._token}", "User-Agent": USER_AGENT}
+        if not path:
+            headers["X-Posttrain-Registration"] = "pending"
+        async with asyncio.timeout(timeout):
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False, verify=_registration_tls()) as client:
+                response = await client.post(
+                    self.internal_url + "/admin/sessions" + path, json=payload, headers=headers
+                )
+                response.raise_for_status()
+                return response.json()
+
     def request(
         self, path: str, payload: dict | None = None, *, method: str = "POST", timeout: float | None = None
     ) -> dict:
         if timeout is None:
             timeout = self.registration_timeout if not path and method == "POST" else 120
-        # The worker that registered the prepared input owns all of its sibling sessions.
+        # The worker that registered the prepared input or Direct group owns all of its sibling sessions.
         headers = None
-        if not path and method == "POST" and payload and "prepared_prompt_id" in payload:
-            headers = {"X-Posttrain-Prompt-Id": payload["prepared_prompt_id"]}
+        if not path and method == "POST" and payload:
+            if "prepared_prompt_id" in payload:
+                headers = {"X-Posttrain-Prompt-Id": payload["prepared_prompt_id"]}
+            elif "direct_group_id" in payload:
+                headers = {"X-Posttrain-Prompt-Id": payload["direct_group_id"]}
         with self._open(path, payload, method, timeout, headers=headers) as response:
             return json.load(response)
 
@@ -209,6 +248,24 @@ class SessionClient:
     def discard_prompt(self, prompt_id: str) -> None:
         """Release the group's processed input after every sibling has finished."""
         with self._open("/" + prompt_id, None, "DELETE", 120, prefix=SINGLE_TURN_PROMPTS):
+            pass
+
+    def acquire_direct_group(self, group_id: str, *, siblings: int) -> int:
+        """Reserve ``siblings`` slots on the least-loaded healthy engine for one Direct prompt group."""
+        headers = {"X-Posttrain-Prompt-Id": group_id, SINGLE_TURN_SIBLINGS_HEADER: str(siblings)}
+        payload = {"siblings": siblings}
+        with self._open(
+            "", payload, "POST", self.registration_timeout, prefix=DIRECT_GROUPS, headers=headers
+        ) as response:
+            assigned = json.load(response)
+        replica = assigned.get("replica")
+        if assigned.get("group_id") != group_id or type(replica) is not int or replica < 0:
+            raise ValueError(f"service returned invalid Direct group assignment: {assigned!r}")
+        return replica
+
+    def release_direct_group(self, group_id: str) -> None:
+        """Release any remaining engine-load reservation held for one Direct prompt group."""
+        with self._open("/" + group_id, None, "DELETE", 30, prefix=DIRECT_GROUPS):
             pass
 
     def fetch_trajectory(

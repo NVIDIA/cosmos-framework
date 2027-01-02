@@ -151,3 +151,34 @@ def test_processed_lidar_counts_override_raw_image_payload(monkeypatch: pytest.M
     assert metrics["image_batch_size"] == 0
     assert metrics["video_batch_size"] == 0
     assert metrics["lidar_batch_size"] == 2
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_grouped_phase_series_reduce_in_one_sum_and_one_max(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two ranks: this one, and a peer whose readings are 1 s slower in every phase and step.
+    calls: list[Any] = []
+
+    def all_reduce(tensor: torch.Tensor, op: Any) -> None:
+        calls.append(op)
+        peer = tensor + 1.0
+        tensor.copy_(tensor + peer if op == torch.distributed.ReduceOp.SUM else torch.maximum(tensor, peer))
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    series = {"decoder_forward": [1.0, 3.0], "vision_forward": [0.5, 0.5], "decoder_backward": [2.0, 4.0]}
+
+    grouped = IterSpeed._reduce_step_series_group(series)
+    assert len(calls) == 2  # one SUM and one MAX for all three phases
+    calls.clear()
+    assert grouped == {name: IterSpeed._reduce_step_series(values) for name, values in series.items()}
+    assert grouped["decoder_forward"] == (3.0, 2.5)
+    assert len(calls) == 6  # the per-series reduction it replaces: two collectives per phase
+    calls.clear()
+    assert IterSpeed._reduce_step_series_group({"decoder_forward": [], "vision_forward": []}) == {
+        "decoder_forward": None,
+        "vision_forward": None,
+    }
+    assert len(calls) == 2  # an empty window still joins the collectives, as every rank must
+    assert IterSpeed._reduce_step_series_group({}) == {}

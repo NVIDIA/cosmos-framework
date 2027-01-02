@@ -61,6 +61,17 @@ class _ComputeWeightWithFP32Gradient(torch.autograd.Function):
         return gradient.float(), None
 
 
+def production_pack_mean(
+    numerator: torch.Tensor, local_count: torch.Tensor, context_parallel_group: dist.ProcessGroup | None
+) -> torch.Tensor:
+    """Give each logical pack equal weight after FSDP averages its shards' gradients."""
+    if context_parallel_group is None:
+        return numerator / local_count.clamp_min(1)
+    pack_count = local_count.detach().clone()  # [] supervised tokens in this CP group
+    dist.all_reduce(pack_count, group=context_parallel_group)
+    return numerator * dist.get_world_size(context_parallel_group) / pack_count.clamp_min(1)
+
+
 def fused_weighted_cross_entropy_loss(
     hidden_states: torch.Tensor,
     labels: torch.Tensor,
@@ -92,7 +103,7 @@ def fused_weighted_cross_entropy_loss(
     Optional FP32 accumulation adds the native per-conversation head gradients
     before casting once to the gathered weight dtype. CE compute and hidden
     gradients keep their original precision, and compute-weight storage is shared.
-    At CP1, local_microbatch_mean normalizes backward by the local supervised tokens.
+    With local_microbatch_mean, backward uses the supervised-token count of the full microbatch across its CP shards.
     Statistics retain their usual sums and counts for token-weighted reporting.
     The chunked backend projects supervised tokens in tiles, computes only
     losses in forward, and recomputes logits in backward with one FP32 head-gradient
@@ -193,10 +204,10 @@ def fused_weighted_cross_entropy_loss(
     if dist.is_available() and dist.is_initialized():
         dist.all_reduce(global_denominator, op=dist.ReduceOp.SUM)
         world_size = dist.get_world_size()
-    # The production Megatron recipe forms each rank's local token mean before ordinary DP/GAS averaging.
+    # The production recipe gives each complete pack equal weight across data ranks and accumulation steps.
     # Keep the independent global counts for logging and validation.
     loss = (
-        numerator / denominator.clamp(min=1)
+        production_pack_mean(numerator, denominator, context_parallel_group)
         if local_microbatch_mean
         else numerator / global_denominator.clamp(min=1) * world_size
     )  # []

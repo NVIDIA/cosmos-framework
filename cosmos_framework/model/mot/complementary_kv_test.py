@@ -87,6 +87,18 @@ def test_basis_uses_full_row_space_and_numerical_rank() -> None:
         complementary_basis(w, 4, 18, 42)
 
 
+def test_full_complement_near_dependent_last_column() -> None:
+    # Align one source row with the sum of two random columns up to a small perturbation.
+    # QR must normalize that nearly dependent column without losing orthogonality to the source.
+    seed = 42
+    draws = torch.randn(24, 17, dtype=torch.float64, generator=torch.Generator().manual_seed(seed))
+    w = torch.randn(7, 24, dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+    w[0] = draws[:, -1] + draws[:, 0] + 1e-6 * w[0]
+    b = complementary_basis(w, heads=1, rank=17, seed=seed)[0]
+    torch.testing.assert_close(w @ b.T, torch.zeros(7, 17, dtype=w.dtype), atol=1e-12, rtol=0)
+    torch.testing.assert_close(b @ b.T, torch.eye(17, dtype=w.dtype), atol=1e-12, rtol=0)
+
+
 @pytest.mark.parametrize("scale", [0.25, 2.0])
 def test_continuity_gradients_and_optimizer_coverage(scale: float) -> None:
     layer = ComplementaryKVLinear(24, 16, head_dim=4, rank=3, delta_lambda=scale).double()

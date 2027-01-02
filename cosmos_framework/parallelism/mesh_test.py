@@ -12,6 +12,8 @@ suites under ``projects/cosmos3/cosmos3/models/mot/``.
 pytest projects/cosmos3/cosmos3/utils/parallelism_test.py -v
 """
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
@@ -384,6 +386,53 @@ def test_validate_raises_on_ep_partition_mismatch() -> None:
     """dp_shard_with_ep * ep must equal world_size."""
     with pytest.raises(ValueError, match="WORLD_SIZE"):
         ParallelDims(world_size=8, dp_shard=8, dp_replicate=1, dp_shard_with_ep=2, ep=2)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("dp_shard_with_ep", "dp_replicate_with_ep", "expected"),
+    [(-1, 1, (4, 1)), (-1, 2, (2, 2)), (1, 4, (1, 4))],
+    ids=["default", "shard-inferred", "explicit"],
+)
+def test_expert_replicate_and_shard_degrees(
+    dp_shard_with_ep: int, dp_replicate_with_ep: int, expected: tuple[int, int]
+) -> None:
+    """The expert shard degree infers from the replicate degree, which defaults to FSDP-only (1)."""
+    pd = ParallelDims(world_size=16, ep=4, dp_shard_with_ep=dp_shard_with_ep, dp_replicate_with_ep=dp_replicate_with_ep)
+    assert (pd.dp_shard_with_ep, pd.dp_replicate_with_ep) == expected
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_validate_raises_on_expert_replicate_partition_mismatch() -> None:
+    """dp_replicate_with_ep * dp_shard_with_ep * ep must equal world_size; the error names the config keys to set."""
+    with pytest.raises(ValueError, match="dp_replicate_with_ep.*Set expert_data_parallel_replicate_degree"):
+        ParallelDims(world_size=8, ep=2, dp_shard_with_ep=2, dp_replicate_with_ep=3)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("dp_replicate_with_ep", "expected"),
+    [(1, ([4, 2], ["dp_shard", "ep"])), (2, ([2, 2, 2], ["dp_replicate", "dp_shard", "ep"]))],
+    ids=["no-replicate", "replicate"],
+)
+def test_moe_mesh_adds_replicate_axis_only_when_replicated(
+    monkeypatch: pytest.MonkeyPatch, dp_replicate_with_ep: int, expected: tuple[list[int], list[str]]
+) -> None:
+    """A singleton expert replicate axis is left out, so existing runs keep the 2-D (dp_shard, ep) mesh."""
+    pd = ParallelDims(world_size=8, ep=2, dp_replicate_with_ep=dp_replicate_with_ep)
+    built: dict[tuple[str, ...], list[int]] = {}
+
+    def record(device_type: str, dims: list[int], names: list[str]) -> object:
+        built[tuple(names)] = dims
+        return MagicMock()
+
+    monkeypatch.setattr(pd, "_build_mesh", record)
+    pd.build_meshes(device_type="cpu")
+    dims, names = expected
+    assert built[tuple(names)] == dims
 
 
 @pytest.mark.L0

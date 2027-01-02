@@ -17,6 +17,7 @@ from cosmos_framework.inference import inferencer, runner
 from cosmos_framework.inference.loading import pipeline as loading_pipeline
 from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 from cosmos_framework.inference.runner_test import (  # noqa: F401  (the fixture)
+    FakeGuardrails,
     RecordingPipeline,
     _request,
     pipeline,
@@ -29,7 +30,8 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 def test_cli_moe_backend_reaches_the_published_loader_and_is_recorded(
     moe_backend: str | None, tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The real CLI, run_inference and Inferencer; only the snapshot lookup and the loader are stood in.
+    # Exercise the real CLI and safety pipeline with scripted guardrails on CPU.
+    guardrails = FakeGuardrails(monkeypatch)
     monkeypatch.setattr(inferencer.DiffusersSnapshot, "from_pretrained", lambda *args, **kwargs: pipeline.snapshot)
     recorded: dict[str, Any] = {}
     monkeypatch.setattr(
@@ -40,11 +42,12 @@ def test_cli_moe_backend_reaches_the_published_loader_and_is_recorded(
     request = _request(tmp_path, seed=4)
     # The CLI enables the diffusion cache by default; the recording executor has no MoT pipeline to cache.
     argv = ["-i", str(request), "-o", str(tmp_path / "out"), "--device", "cpu", "--local-files-only"]
-    argv.append("--no-diffusion-cache")
+    argv.extend(["--no-diffusion-cache", "--guardrails"])
     if moe_backend is not None:
         argv += ["--moe-backend", moe_backend]
     monkeypatch.setattr(sys, "argv", ["inference", *argv])
     runner.main()
+    assert guardrails.calls == [{"offload_guardrail_models": False}]
     # Unset keeps the loader's own default, so the keyword is passed only when chosen.
     assert recorded.get("moe_backend") == moe_backend and ("moe_backend" in recorded) == (moe_backend is not None)
     assert json.loads((tmp_path / "out" / "setup_args.json").read_text())["moe_backend"] == moe_backend

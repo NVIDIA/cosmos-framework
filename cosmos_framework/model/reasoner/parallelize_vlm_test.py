@@ -14,8 +14,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+from cosmos_framework.configs.base.defaults.activation_checkpointing import (
+    ActivationCheckpointingConfig,
+)
+from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.model.reasoner.parallelize import apply_fsdp
+from cosmos_framework.model.reasoner.parallelize import apply_ep, apply_fsdp, parallelize
 
 
 class _Block(nn.Module):
@@ -230,3 +234,40 @@ def test_whole_encoders_refuse_qwen35() -> None:
     """Qwen3.5 calls its vision tower a variable number of times per step; a separate unit would desynchronize."""
     with pytest.raises(ValueError, match="Qwen3.5"):
         _wrap_vlm(_vlm_hf_model(model_type="qwen3_5"), ParallelismConfig(fsdp_whole_encoders=True))
+
+
+class _EveryExpertBlock(nn.Module):
+    """A MoE block, as expert parallelism finds them, whose tokens go to all of its experts."""
+
+    _ep_compiled_regions = ("_route_fn",)
+
+    def __init__(self, num_experts: int) -> None:
+        super().__init__()
+        self.experts = nn.Module()
+        self.experts.top_k = num_experts
+        self.experts.gate_up_proj = nn.Parameter(torch.zeros(num_experts, 4, 2))  # [E,2I,D]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_compiled_expert_parallelism_refuses_selective_checkpointing() -> None:
+    """Compiled EP regions inside a selective checkpoint corrupt the saved attention outputs; refused at setup."""
+    with patch("cosmos_framework.model.reasoner.parallelize.apply_ep") as ep:
+        with pytest.raises(ValueError, match="does not support selective activation checkpointing"):
+            parallelize(
+                MagicMock(),
+                MagicMock(ep_enabled=True),
+                ParallelismConfig(),
+                "bfloat16",
+                ActivationCheckpointingConfig(mode="selective"),
+                CompileConfig(enabled=True),
+            )
+    ep.assert_not_called()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_expert_parallelism_refuses_routing_every_token_to_every_expert() -> None:
+    """No recipe routes every token to every expert, and the compiled routing region cannot compile that top-k."""
+    with pytest.raises(ValueError, match="fewer experts than there are"):
+        apply_ep(MagicMock(model=nn.Sequential(_EveryExpertBlock(4))), MagicMock(), ParallelismConfig())

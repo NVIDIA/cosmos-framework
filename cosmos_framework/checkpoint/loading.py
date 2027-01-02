@@ -72,10 +72,11 @@ import pydantic
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from torch.distributed.checkpoint.filesystem import FileSystemReader, FileSystemWriter
+from torch.distributed.checkpoint.filesystem import FileSystemWriter
 from typing_extensions import Self, override
 
 from cosmos_framework.checkpoint.dcp import CustomLoadPlanner, CustomSavePlanner, ModelWrapper
+from cosmos_framework.checkpoint.storage.filesystem import FileSystemReader
 from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageReader
 from cosmos_framework.configs.core.flags import EXPERIMENTAL_CHECKPOINTS, INTERNAL, StrEnum
 from cosmos_framework.runtime.io import easy_io
@@ -620,18 +621,25 @@ def _get_overlay_config(model_type: str) -> tuple[list[str], collections.abc.Cal
 
 
 def checkpoint_path_to_cached_path(
-    path: str, cache_rootdir: str | None = None, *, load_ema_to_reg: bool = False
+    path: str,
+    cache_rootdir: str | None = None,
+    *,
+    load_ema_to_reg: bool = False,
+    text_value_scale_mode: str | None = None,
 ) -> str:
-    """Cache S3 checkpoints by bucket, object key and the selected weight set."""
+    """Cache S3 checkpoints by bucket, object key, weight set and learned text scale mode."""
     if cache_rootdir is None:
         homedir = os.getenv("HOME") or ""
         cache_rootdir = osp.join(homedir, ".cache/cosmos-framework/checkpoints/")
 
     if path.startswith("s3://"):
-        # Do not reuse caches that may have dropped or synthesized KV factors.
-        return osp.join(
-            cache_rootdir, "kv-validated-v2", "ema" if load_ema_to_reg else "regular", path.removeprefix("s3://")
-        )
+        # Do not reuse caches that may have dropped or synthesized KV factors or text value scales.
+        weight_set = "ema" if load_ema_to_reg else "regular"
+        # Re-saving a legacy untagged checkpoint adds the target's mode marker. Isolate that
+        # choice from other modes and from older caches populated without a mode in the path.
+        if text_value_scale_mode in ("exp", "linear"):
+            weight_set += f"-scale-{text_value_scale_mode}"
+        return osp.join(cache_rootdir, "kv-validated-v3", weight_set, path.removeprefix("s3://"))
     else:
         return path
 

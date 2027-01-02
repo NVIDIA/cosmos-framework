@@ -13,7 +13,10 @@ from cosmos_framework.trainer.pipelines.mot.losses import (
     FlowMatchingLossItems,
     compute_flow_matching_loss,
 )
-from cosmos_framework.trainer.pipelines.mot.spatial_loss import build_spatial_loss_components
+from cosmos_framework.trainer.pipelines.mot.spatial_loss import (
+    build_spatial_loss_components,
+    build_target_spatial_loss_components,
+)
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -266,3 +269,78 @@ def test_uniform_metric_is_zero_on_ranks_without_noisy_tokens() -> None:
     loss.backward()
     assert metrics["flow_matching_loss_vision_uniform"] == 0
     assert not metrics["flow_matching_loss_vision_uniform"].requires_grad
+
+
+def test_build_target_spatial_loss_components_multi_ref_arbitrary_counts_and_shapes() -> None:
+    config = SpatialLossConfig(
+        ("background", "face"), {"background": 1.0, "face": 11.0}, {"face": 0}, allow_unweighted_batches=True
+    )
+    # Packed batch with 4 logical samples:
+    # - sample 0: 3 vision items (2 refs with mismatched resolutions + 1 target [1,1,1,2,2]) with face presence
+    # - sample 1: 1 vision item (T2I target) with None presence -> unweighted
+    # - sample 2: 0 vision items (text-only) with None presence -> skipped cleanly
+    # - sample 3: 4 vision items (3 refs with arbitrary shapes + 1 target [1,1,1,3,2]) with face presence
+    latents = [
+        torch.zeros(1, 4, 1, 5, 3),  # sample 0 ref 0
+        torch.zeros(1, 4, 1, 3, 7),  # sample 0 ref 1
+        torch.zeros(1, 4, 1, 2, 2),  # sample 0 target (index 2)
+        torch.zeros(1, 4, 1, 4, 4),  # sample 1 target (index 3)
+        torch.zeros(1, 4, 1, 6, 4),  # sample 3 ref 0
+        torch.zeros(1, 4, 1, 2, 5),  # sample 3 ref 1
+        torch.zeros(1, 4, 1, 8, 8),  # sample 3 ref 2
+        torch.zeros(1, 4, 1, 3, 2),  # sample 3 target (index 7)
+    ]
+    p0 = torch.zeros(2, 1, 2, 2, dtype=torch.bool)
+    p0[0] = True
+    p0[1, 0, 0, 1] = True
+    p0[0, 0, 0, 1] = False
+    p3 = torch.zeros(2, 1, 3, 2, dtype=torch.bool)
+    p3[0] = True
+    p3[1, 0, 2, 0] = True
+    p3[0, 0, 2, 0] = False
+
+    components = build_target_spatial_loss_components(
+        latents=latents,
+        counts=[3, 1, 0, 4],
+        views=[1] * len(latents),
+        config=config,
+        native_presence=[p0, None, None, p3],
+    )
+    assert len(components) == len(latents)
+    for idx in (0, 1, 3, 4, 5, 6):
+        assert components[idx] is None
+    assert components[2] is not None and components[2].shape == (2, 1, 2, 2)
+    torch.testing.assert_close(components[2][1, 0, 0, 1], torch.tensor(11.0))
+    torch.testing.assert_close(components[2][0, 0, 0, 0], torch.tensor(1.0))
+    assert components[7] is not None and components[7].shape == (2, 1, 3, 2)
+    torch.testing.assert_close(components[7][1, 0, 2, 0], torch.tensor(11.0))
+    torch.testing.assert_close(components[7][0, 0, 0, 0], torch.tensor(1.0))
+
+    # Works with default counts=None, views=None (1 item, 1 view per sample).
+    single = build_target_spatial_loss_components([latents[2]], None, None, config, [p0])
+    assert len(single) == 1 and single[0] is not None
+    torch.testing.assert_close(single[0], components[2])
+
+
+def test_build_target_spatial_loss_components_rejects_invalid_inputs() -> None:
+    config = SpatialLossConfig(("background", "face"), {"background": 1.0, "face": 11.0}, {"face": 0})
+    presence = torch.ones(2, 1, 2, 2, dtype=torch.bool)
+    latents = [torch.zeros(1, 4, 1, 2, 2)]
+
+    with pytest.raises(ValueError, match="requires vision targets"):
+        build_target_spatial_loss_components(None, [1], [1], config, [presence])
+    with pytest.raises(ValueError, match="ownership mismatch"):
+        build_target_spatial_loss_components(latents, [2], [1], config, [presence])
+    with pytest.raises(ValueError, match="ownership mismatch"):
+        build_target_spatial_loss_components(latents, [1], [1, 1], config, [presence])
+    with pytest.raises(ValueError, match="target-aligned dataloader masks"):
+        build_target_spatial_loss_components(latents, [1], [1], config, None)
+    with pytest.raises(ValueError, match="target-aligned dataloader masks"):
+        build_target_spatial_loss_components(latents, [1], [1], config, [presence, None])
+    with pytest.raises(ValueError, match="mask for every supervised sample"):
+        build_target_spatial_loss_components([latents[0], latents[0]], [1, 1], [1, 1], config, [presence, None])
+    allow_unweighted = SpatialLossConfig(
+        ("background", "face"), {"background": 1.0, "face": 11.0}, {"face": 0}, allow_unweighted_batches=True
+    )
+    with pytest.raises(ValueError, match="needs a vision target"):
+        build_target_spatial_loss_components(latents, [0, 1], [1], allow_unweighted, [presence, None])

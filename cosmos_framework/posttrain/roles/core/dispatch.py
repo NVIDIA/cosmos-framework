@@ -216,6 +216,8 @@ _TOKEN_TRAIN_BATCH = Sharded(
         "balance_train_samples",
         "train_token_budget",
         "packing_micro_counts",
+        "token_pack_strategy",
+        "recorded_slots",
     ),
     partition=Partition(
         fn="cosmos_framework.posttrain.workers.token_batching:partition_token_rows",
@@ -225,7 +227,20 @@ _TOKEN_TRAIN_BATCH = Sharded(
     ),
 )
 PROFILE_DISPATCH["grpo_token_packing"] = {
-    ("trainer", method, "batch"): _TOKEN_TRAIN_BATCH for method in ("train", "compute_old_logprobs")
+    ("trainer", method, "batch"): _TOKEN_TRAIN_BATCH
+    for method in ("train", "compute_old_logprobs", "compute_reference_logprobs")
+}
+# Independent teachers return one joined batch; an FSDP teacher returns distinct
+# scored shards. The packed student must collect each shard once before ID selection.
+PROFILE_DISPATCH["agent_mopd_token_packing"] = {
+    **PROFILE_DISPATCH["agent_mopd"],
+    ("trainer", "train", "batch"): Sharded(
+        reduce=_TOKEN_TRAIN_BATCH.reduce,
+        select=_TOKEN_TRAIN_BATCH.select,
+        select_params=_TOKEN_TRAIN_BATCH.select_params,
+        partition=_TOKEN_TRAIN_BATCH.partition,
+        rank_partitioned=True,
+    ),
 }
 
 # Producer methods whose result is one shard per context-parallel group: every member of a group

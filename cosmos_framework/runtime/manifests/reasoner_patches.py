@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+import itertools
 
 import torch
 import transformers
@@ -134,8 +135,8 @@ def patch_qwen3_vl_moe_grouped_mm_experts(model: torch.nn.Module) -> int:
       weights are transposed from HF's layout; state-dict keys, the fused ``mlp.experts.*`` mapping in
       ``safetensors_loader.load_vlm_model``, and the FSDP dim-0 (expert-axis) shard plan are
       all untouched.
-    - ``block.forward`` keeps HF's routing math (fp32 softmax → top-k → renormalize → cast)
-      but hands the top-k scores/indices straight to the experts instead of materializing
+    - ``block.forward`` keeps HF's routing math (fp32 softmax → top-k → renormalize → cast),
+      in ``block._route_fn`` so expert parallelism can compile it as its own region, but hands the top-k scores/indices straight to the experts instead of materializing
       the dense ``[num_tokens,num_experts]`` routing-weight matrix. It returns this layer's
       reduced load-balancing statistics alongside the expert output, which is far cheaper than HF's
       ``output_router_logits`` route, which keeps every layer's ``[num_tokens,num_experts]``
@@ -172,7 +173,7 @@ def patch_qwen3_vl_moe_grouped_mm_experts(model: torch.nn.Module) -> int:
     if not transformers.__version__.startswith(_EXPECTED_TRANSFORMERS_VERSION_PREFIX):
         raise ValueError(f"monkey patching transformers version {transformers.__version__} is not supported")
 
-    Qwen3VLMoeTextExpertsGroupedMm, forward_with_lbl_metadata = _make_qwen3_vl_moe_block_forward()
+    Qwen3VLMoeTextExpertsGroupedMm, route, forward_with_lbl_metadata = _make_qwen3_vl_moe_block_forward()
 
     blocks = [module for module in model.modules() if isinstance(module, Qwen3VLMoeTextSparseMoeBlock)]
     if not blocks:
@@ -205,6 +206,10 @@ def patch_qwen3_vl_moe_grouped_mm_experts(model: torch.nn.Module) -> int:
         experts.forward = Qwen3VLMoeTextExpertsGroupedMm.forward.__get__(experts, type(experts))
         experts._compute_routes = Qwen3VLMoeTextExpertsGroupedMm._compute_routes.__get__(experts, type(experts))
         block.forward = forward_with_lbl_metadata.__get__(block, type(block))
+        # The forward routes through this function, which expert parallelism compiles as its own region
+        # (``ExpertParallelRegionCompiler``); a plain function on the instance, so it takes the block first.
+        block._route_fn = route
+        block._ep_compiled_regions = ("_route_fn",)
 
     log.info(f"Patched {len(blocks)} Qwen3VLMoeTextSparseMoeBlock instance(s) with grouped_mm experts")
     return len(blocks)
@@ -216,13 +221,6 @@ _VARLEN_VISION_ATTENTION_MARK = "_cosmos_packed_varlen_attention"
 
 def patch_qwen3_vl_vision_varlen_attention(model: torch.nn.Module, *, max_padded_tokens: int = 0) -> int:
     """Configure the Qwen3-VL vision tower to use variable-length attention."""
-    if not transformers.__version__.startswith(_EXPECTED_TRANSFORMERS_VERSION_PREFIX):
-        raise ValueError(f"monkey patching transformers version {transformers.__version__} is not supported")
-
-    # Local import: the adapter pulls in imaginaire.attention, which probes for flash/NATTEN
-    # backends at module scope, and backbones that never reach this patch must not pay for that.
-    from cosmos_framework.model.attention.hf_attention_cosmos import hf_attention_cosmos
-
     if max_padded_tokens < 0:
         raise ValueError("Vision attention padded-token budget must be nonnegative")
 
@@ -232,6 +230,14 @@ def patch_qwen3_vl_vision_varlen_attention(model: torch.nn.Module, *, max_padded
         raise ValueError(
             f"Found no supported Qwen3VLVisionModel or Qwen3VLMoeVisionModel to patch under {type(model).__name__}"
         )
+    # Native towers own both forwards in-tree. Check the entire set before patching any HF tower.
+    if not all(isinstance(tower, NativeQwen3VLVisionModel) for tower in towers):
+        if not transformers.__version__.startswith(_EXPECTED_TRANSFORMERS_VERSION_PREFIX):
+            raise ValueError(f"monkey patching transformers version {transformers.__version__} is not supported")
+
+    # Local import: the adapter pulls in imaginaire.attention, which probes for flash/NATTEN
+    # backends at module scope, and backbones that never reach this patch must not pay for that.
+    from cosmos_framework.model.attention.hf_attention_cosmos import hf_attention_cosmos
 
     make_patched_vision_attention_forward, make_patched_vision_tower_forward = _make_qwen3_vl_vision_forwards(
         hf_attention_cosmos, max_padded_tokens
@@ -271,20 +277,27 @@ def patch_qwen3_vl_vision_varlen_attention(model: torch.nn.Module, *, max_padded
     return n_patched
 
 
-# Longest-frame lengths, in patches, that select each FA4 (flash-attn-4 4.0.0b37) kernel variant for packed vision
-# attention on data-center Blackwell, where its query tiles are 128 rows: at most 128 (one tile per CTA), 129-256
-# (two tiles, statically scheduled) and over 256. The backward has two variants, at most 128 and over 128, plus a
-# pre- and a post-processing kernel. FA4 compiles each the first time a process needs it, in 1.4-3 s, so the first
-# text-only pack on a rank (its 16x16 placeholder image is 256 patches) or its first pack of small images would
-# otherwise stall every other rank at the next collective.
-_VISION_ATTENTION_WARMUP_FRAMES = (100, 200, 1024)
+# Packed vision attention shapes, as (longest frame in patches, number of frames), that select each FA4
+# (flash-attn-4 4.0.0b37) kernel variant on data-center Blackwell, where its query tiles are 128 rows. Two inputs
+# pick the variant:
+# - The longest frame: at most 128 (one tile per CTA), 129-256 (two tiles, statically scheduled) or over 256. The
+#   backward has two variants, at most 128 and over 128.
+# - The number of frames: over 256 (FA4's BIN_BATCH_SEARCH_THRESH) adds a batch-lookup aid to the varlen scheduler,
+#   which changes the forward, backward, backward pre- and post-processing kernels and compiles two helper kernels.
+#   A rank packs over 256 frames when a long video lands in its span.
+# FA4 compiles each variant the first time a process needs it, in 1.4-3 s, so the first text-only pack on a rank (its
+# 16x16 placeholder image is 256 patches), its first pack of small images or its first pack of over 256 frames would
+# otherwise stall every other rank at the next collective. A call of n frames holds one frame of the longest length
+# and n - 1 frames of one 2x2 merge block (4 patches): only the longest frame and the count select the variant.
+_VISION_ATTENTION_WARMUP_SHAPES = tuple((longest, frames) for frames in (1, 257) for longest in (100, 200, 1024))
+_VISION_ATTENTION_WARMUP_SHORT_FRAME = 4
 
 
 def warm_up_qwen3_vl_vision_attention(model: torch.nn.Module, device: torch.device) -> int:
-    """Compile the patched vision attention's kernels before training, once per frame length.
+    """Compile the patched vision attention's kernels before training, once per kernel-selecting packed shape.
 
     Each distinct geometry of the vision attention that ``patch_qwen3_vl_vision_varlen_attention`` patched under
-    ``model`` runs once per entry of ``_VISION_ATTENTION_WARMUP_FRAMES`` through the same adapter as the patched
+    ``model`` runs once per entry of ``_VISION_ATTENTION_WARMUP_SHAPES`` through the same adapter as the patched
     blocks, so the selected backend and its flags (including deterministic mode) match training and any kernels it
     compiles on first use are compiled here, on every rank, rather than mid-run. A call also runs a backward when
     training will: when a trainable parameter of its tower feeds some block's attention input (a run that trains
@@ -322,14 +335,16 @@ def warm_up_qwen3_vl_vision_attention(model: torch.nn.Module, device: torch.devi
     generator = torch.Generator(device=device).manual_seed(0)
     calls = 0
     for (heads, head_dim), (attention, backward) in geometries.items():
-        for frames in _VISION_ATTENTION_WARMUP_FRAMES:
+        for longest, frames in _VISION_ATTENTION_WARMUP_SHAPES:
+            lengths = [longest] + [_VISION_ATTENTION_WARMUP_SHORT_FRAME] * (frames - 1)  # [frames]
+            cu_seqlens = torch.tensor([0, *itertools.accumulate(lengths)], device=device, dtype=torch.int32)  # [F+1]
+            total = sum(lengths)
             query, key, value = (
                 torch.randn(
-                    1, heads, frames, head_dim, device=device, dtype=torch.bfloat16, generator=generator
+                    1, heads, total, head_dim, device=device, dtype=torch.bfloat16, generator=generator
                 ).requires_grad_(backward)
                 for _ in range(3)
             )  # [1,H,N,D] each, as the patched vision attention passes them
-            cu_seqlens = torch.tensor([0, frames], device=device, dtype=torch.int32)  # [2]
             output, _ = hf_attention_cosmos(
                 attention,
                 query,
@@ -340,8 +355,8 @@ def warm_up_qwen3_vl_vision_attention(model: torch.nn.Module, device: torch.devi
                 dropout=0.0,
                 cu_seq_lens_q=cu_seqlens,
                 cu_seq_lens_k=cu_seqlens,
-                max_length_q=frames,
-                max_length_k=frames,
+                max_length_q=longest,
+                max_length_k=longest,
                 is_causal=False,
             )  # [1,N,H,D]
             if backward:

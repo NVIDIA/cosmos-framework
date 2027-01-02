@@ -724,11 +724,18 @@ class WorkerGroup:
         self.placement: dict[str, Any] = placement  # pin_to / colocate_with — consumed by Placement
         self._backend: Any = None  # set by bind_device_groups(); None ⇒ local sync-eager
 
-    def plan_token_batches(self, batch: Any, n_mini: int, token_budget: int) -> tuple[int, ...]:
+    def plan_token_batches(
+        self, batch: Any, n_mini: int, token_budget: int, *, token_pack_strategy: str = "long_short"
+    ) -> tuple[int, ...]:
         """Plan metadata once; return only microstep counts to the controller."""
         if self._backend is not None:
             return self._backend.plan_token_batches(
-                self.name, batch, n_mini, token_budget, dispatch_profile=self.dispatch_profile
+                self.name,
+                batch,
+                n_mini,
+                token_budget,
+                dispatch_profile=self.dispatch_profile,
+                token_pack_strategy=token_pack_strategy,
             )
         import torch.distributed as dist
 
@@ -736,7 +743,9 @@ class WorkerGroup:
 
         rows = batch.result() if isinstance(batch, Handle) else batch
         world = (dist.get_world_size() if dist.is_initialized() else 1) // self.context_parallel
-        return tuple(len(steps) for steps in token_batch_plan(rows, n_mini, world, token_budget))
+        return tuple(
+            len(steps) for steps in token_batch_plan(rows, n_mini, world, token_budget, strategy=token_pack_strategy)
+        )
 
     def _bind_backend(self, backend: Any) -> None:
         self._backend = backend

@@ -358,6 +358,25 @@ async def proxy_harness(
                 batches = [[token] for token in ids] if body["stream"] else [ids]
                 offset = 0
                 for index, batch in enumerate(batches):
+                    scores = [-(offset + j + 1) / len(ids) for j in range(len(batch))]
+                    logprobs: dict[str, Any] = {}
+                    if config.sampling_support_replay and (width := body["sampling_params"]["logprobs"]):
+                        # The controlled engine always selects its scripted token. Include the
+                        # masked tail so the proxy can verify the full support on training turns.
+                        scores = [0.0] * len(batch)
+                        candidates = (np.asarray(batch)[:, None] + np.arange(width)) % len(model.tokenizer)
+                        ranked = np.full(candidates.shape, -np.inf, dtype="<f4")
+                        ranked[:, 0] = 0.0
+                        logprobs["sampler_head"] = {
+                            "k": width,
+                            "sampled_logprobs": scores,
+                            "token_ids": base64.b64encode(candidates.astype("<i4").tobytes()).decode(),
+                            "logprobs": base64.b64encode(ranked.tobytes()).decode(),
+                        }
+                    logprobs["content"] = [
+                        {"token": f"token_id:{token}", "logprob": score}
+                        for token, score in zip(batch, scores, strict=True)
+                    ]
                     chunk = {
                         "request_id": "generate-tokens-" + body["request_id"],
                         "worker_id": name,
@@ -368,12 +387,7 @@ async def proxy_harness(
                                     batch, skip_special_tokens=False, clean_up_tokenization_spaces=False
                                 ),
                                 "token_ids": batch,
-                                "logprobs": {
-                                    "content": [
-                                        {"token": f"token_id:{token}", "logprob": -(offset + j + 1) / len(ids)}
-                                        for j, token in enumerate(batch)
-                                    ]
-                                },
+                                "logprobs": logprobs,
                                 "finish_reason": reason if index + 1 == len(batches) else None,
                             }
                         ],

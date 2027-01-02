@@ -2073,7 +2073,14 @@ def test_invalid_parallelism_fails_before_any_write_or_load(
     monkeypatch.setattr(inferencer, "_init_distributed", lambda: pytest.fail("no process group may be created"))
     with pytest.raises(ValueError, match=re.escape("cp_size(1) * cfgp_size(2) must divide WORLD_SIZE(3)")):
         runner.run_inference([_request(tmp_path)], tmp_path / "out", pipeline=pipeline)
-    # Without an executor the same validation precedes the snapshot lookup and the loader.
+    # Automatic CFG on a cold run may use a provisional serial mesh. The process group must exist
+    # before reading requests to accept or reject it, but the snapshot and loader stay untouched.
+    monkeypatch.setattr(inferencer, "_init_distributed", lambda: None)
+    monkeypatch.setattr(
+        inferencer.DiffusersSnapshot,
+        "from_pretrained",
+        lambda *args, **kwargs: pytest.fail("no snapshot may be loaded"),
+    )
     with pytest.raises(ValueError, match="must divide"):
         runner.run_inference([_request(tmp_path)], tmp_path / "out", checkpoint_path="not-loaded")
     assert pipeline.calls == [] and not (tmp_path / "out").exists()
@@ -3159,29 +3166,43 @@ def test_two_rank_guardrail_decisions_follow_the_original_protocol(tmp_path: Pat
     assert rank1["files"] == []
 
 
-def _patch_vote_collectives(monkeypatch: pytest.MonkeyPatch, *, flag: int, gathered: list[Any]) -> None:
+def _patch_vote_collectives(
+    monkeypatch: pytest.MonkeyPatch, *, flag: int, gathered: list[Any], expected_group: Any = None
+) -> None:
     """The original's decision-path rig (common/guardrail_outcomes_test.py:114-149 at main T f29a23915ed):
     no process group; the vote's collectives are replaced by their outcome."""
     monkeypatch.setattr(inferencer.torch, "zeros", lambda *_args, **_kwargs: torch.tensor([flag]))  # [1]
     monkeypatch.setattr(inferencer.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(inferencer.dist, "all_reduce", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(inferencer.dist, "get_world_size", lambda: 2)
 
-    def gather(codes: list[tuple[str, str | None] | None], _local_code: tuple[str, str | None] | None) -> None:
+    def reduce(_flag: torch.Tensor, *, op: Any, group: Any = None) -> None:
+        assert group is expected_group
+
+    def world_size(group: Any = None) -> int:
+        assert group is expected_group
+        return 2
+
+    def gather(
+        codes: list[tuple[str, str | None] | None], _local_code: tuple[str, str | None] | None, *, group: Any = None
+    ) -> None:
+        assert group is expected_group
         codes[:] = gathered
 
+    monkeypatch.setattr(inferencer.dist, "all_reduce", reduce)
+    monkeypatch.setattr(inferencer.dist, "get_world_size", world_size)
     monkeypatch.setattr(inferencer.dist, "all_gather_object", gather)
 
 
+@pytest.mark.parametrize("grouped", [False, True], ids=["world", "replica"])
 @pytest.mark.parametrize("remote_code", ["text_guardrail", "video_guardrail", "technical_error"])
 def test_distributed_rejection_is_preserved_on_a_rank_without_local_error(
-    monkeypatch: pytest.MonkeyPatch, remote_code: str
+    monkeypatch: pytest.MonkeyPatch, remote_code: str, grouped: bool
 ) -> None:
+    group: Any = object() if grouped else None
     remote = (remote_code, "sample" if remote_code != "technical_error" else None)
-    _patch_vote_collectives(monkeypatch, flag=1, gathered=[None, remote])
+    _patch_vote_collectives(monkeypatch, flag=1, gathered=[None, remote], expected_group=group)
     expected = RuntimeError if remote_code == "technical_error" else inferencer.GuardrailBlockedError
     with pytest.raises(expected) as error:
-        with inferencer.sync_distributed_errors(torch.device("cpu")):
+        with inferencer.sync_distributed_errors(torch.device("cpu"), group=group):
             pass
     if isinstance(error.value, inferencer.GuardrailBlockedError):
         assert error.value.stage == remote_code and error.value.sample_name == "sample"
@@ -4118,6 +4139,427 @@ def test_config_layout_is_retained_when_checkpoint_has_no_recorded_flag(
     path = tmp_path / "config.json"
     path.write_text(json.dumps(make_inference_document(view)))
     assert inferencer._request_view(pipeline.snapshot, path)["per_view_captions"] is True
+
+
+def test_cli_parses_lora_overlay_flags_and_forwards_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.inference.preprocessing.requests import CheckpointOverrides
+
+    runner_hints = get_type_hints(runner.InferenceArgs, include_extras=True)
+    overrides_hints = get_type_hints(CheckpointOverrides, include_extras=True)
+    for field_name in (
+        "lora_checkpoint_path",
+        "lora_credential_path",
+        "lora_weights_source",
+        "lora_rank",
+        "lora_alpha",
+        "lora_target_modules",
+        "lora_zero_init",
+    ):
+        assert runner_hints[field_name] == overrides_hints[field_name]
+
+    request = _request(tmp_path)
+    argv = ["-i", str(request), "-o", str(tmp_path / "out")]
+    flags = [
+        "--lora-checkpoint-path",
+        "s3://bucket/lora/checkpoints/iter_000150",
+        "--lora-credential-path",
+        str(tmp_path / "lora-access.json"),
+        "--lora-weights-source",
+        "net",
+        "--lora-rank",
+        "32",
+        "--lora-alpha",
+        "32.0",
+        "--lora-target-modules",
+        "q_proj,v_proj",
+    ]
+    if not TRAINING:
+        with pytest.raises(SystemExit):
+            tyro.cli(runner.InferenceArgs, args=[*argv, *flags], console_outputs=False)
+        return
+
+    recorded: dict[str, Any] = {}
+    monkeypatch.setattr(
+        runner, "run_inference", lambda input_paths, output_dir, **kwargs: recorded.update(kwargs) or []
+    )
+    monkeypatch.setattr(sys, "argv", ["inference", *argv, *flags])
+    runner.main()
+    assert recorded["lora_checkpoint_path"] == "s3://bucket/lora/checkpoints/iter_000150"
+    assert recorded["lora_credential_path"] == str(tmp_path / "lora-access.json")
+    assert recorded["lora_weights_source"] == "net"
+    assert recorded["lora_rank"] == 32
+    assert recorded["lora_alpha"] == 32.0
+    assert recorded["lora_target_modules"] == "q_proj,v_proj"
+    assert recorded["lora_zero_init"] is False
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_run_inference_dcp_preserves_lora_overlay_through_create_inferencer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: bool
+) -> None:
+    """create_inferencer must not drop lora_* fields when it rebuilds CheckpointOverrides from the setup."""
+    from cosmos_framework.checkpoint.lora_overlay import LoRAOverlayConfig
+    from cosmos_framework.inference.preprocessing import omni_requests
+    from cosmos_framework.parallelism import context
+
+    if remote:
+        base_path = "s3://bucket/exp/checkpoints/iter_000010000"
+    else:
+        ckpt_dir = tmp_path / "base_ckpt" / "model"
+        ckpt_dir.mkdir(parents=True)
+        (ckpt_dir / ".metadata").write_text("{}")
+        (ckpt_dir / "part.distcp").touch()
+        base_path = str(ckpt_dir.parent)
+
+    captured_setup: list[OmniSetupArgs] = []
+
+    class _FakeOwner:
+        ar_post_saturation_mode = "default"
+        attention_io_layout = "sequence_sharded"
+        parallelism_preset = "latency"
+        _config_view = None
+        _setup_args = None
+
+        def run(self, *args: Any, **kwargs: Any) -> list[SampleOutputs]:
+            return []
+
+    monkeypatch.setattr(omni_requests, "_get_device_memory_bytes", lambda: 10**12)
+    monkeypatch.setattr(context, "_maybe_init_distributed", lambda: None)
+    monkeypatch.setattr(
+        runner,
+        "training_inferencer",
+        lambda setup: captured_setup.append(setup) or _FakeOwner(),
+    )
+
+    runner.run_inference(
+        [_request(tmp_path)],
+        tmp_path / "out",
+        checkpoint_path=base_path,
+        experiment="lora_exp",
+        lora_checkpoint_path="s3://bucket/lora/checkpoints/iter_000150",
+        lora_credential_path=str(tmp_path / "lora-access.json"),
+        lora_weights_source="net",
+        lora_rank=32,
+        lora_alpha=64.0,
+        lora_target_modules="q_proj,k_proj",
+        dp_shard_size=1,
+        cp_size=1,
+        cfgp_size=1,
+    )
+    assert len(captured_setup) == 1
+    overlay = captured_setup[0].build_lora_overlay_config()
+    assert overlay == LoRAOverlayConfig(
+        checkpoint_path="s3://bucket/lora/checkpoints/iter_000150",
+        credential_path=str(tmp_path / "lora-access.json"),
+        weights_source="net",
+        rank=32,
+        alpha=64.0,
+        target_modules="q_proj,k_proj",
+        zero_init=False,
+    )
+
+
+def test_resolved_setup_dump_omits_lora_options_left_at_their_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``setup_args.json`` is the JSON dump of the resolved setup. Without a LoRA overlay it must not gain lora_*
+    keys (an older reader of the file forbids unknown keys); options that are set are written."""
+    from cosmos_framework.inference.preprocessing import omni_requests
+    from cosmos_framework.parallelism import context
+
+    captured_setup: list[OmniSetupArgs] = []
+
+    class _FakeOwner:
+        ar_post_saturation_mode = "default"
+        attention_io_layout = "sequence_sharded"
+        parallelism_preset = "latency"
+        _config_view = None
+        _setup_args = None
+
+        def run(self, *args: Any, **kwargs: Any) -> list[SampleOutputs]:
+            return []
+
+    monkeypatch.setattr(omni_requests, "_get_device_memory_bytes", lambda: 10**12)
+    monkeypatch.setattr(context, "_maybe_init_distributed", lambda: None)
+    monkeypatch.setattr(runner, "training_inferencer", lambda setup: captured_setup.append(setup) or _FakeOwner())
+
+    def _resolved_setup_dump(**lora_options: Any) -> dict[str, Any]:
+        captured_setup.clear()
+        runner.run_inference(
+            [_request(tmp_path)],
+            tmp_path / "out",
+            checkpoint_path="s3://bucket/exp/checkpoints/iter_000010000",
+            experiment="exp",
+            dp_shard_size=1,
+            cp_size=1,
+            cfgp_size=1,
+            **lora_options,
+        )
+        assert len(captured_setup) == 1
+        return json.loads(captured_setup[0].model_dump_json())
+
+    without_overlay = _resolved_setup_dump()
+    assert not [key for key in without_overlay if key.startswith("lora_")]
+    assert captured_setup[0].build_lora_overlay_config() is None
+
+    with_overlay = _resolved_setup_dump(
+        lora_checkpoint_path="s3://bucket/adapter/checkpoints/iter_000000150", lora_rank=32
+    )
+    assert {key: value for key, value in with_overlay.items() if key.startswith("lora_")} == {
+        "lora_checkpoint_path": "s3://bucket/adapter/checkpoints/iter_000000150",
+        "lora_rank": 32,
+    }
+    assert {key: value for key, value in with_overlay.items() if not key.startswith("lora_")} == without_overlay
+
+
+def test_create_inferencer_dcp_rebuild_forwards_the_checkpoint_fields_and_the_lora_options_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """For a DCP path, create_inferencer rebuilds CheckpointOverrides from the same seven setup fields as before
+    the LoRA options existed, plus the seven lora_* options. Other setup fields are not forwarded: a
+    caller-set ``model_memory_bytes`` is still replaced by the rebuilt checkpoint's value."""
+    from cosmos_framework.inference.preprocessing import omni_requests
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+    from cosmos_framework.parallelism import context
+
+    forwarded: list[dict[str, Any]] = []
+    real_checkpoint_overrides = runner.CheckpointOverrides
+
+    def _recording_checkpoint_overrides(**kwargs: Any) -> Any:
+        forwarded.append(kwargs)
+        return real_checkpoint_overrides(**kwargs)
+
+    captured_setup: list[OmniSetupArgs] = []
+
+    class _FakeOwner:
+        ar_post_saturation_mode = "default"
+        attention_io_layout = "sequence_sharded"
+        parallelism_preset = "latency"
+        _config_view = None
+        _setup_args = None
+
+    monkeypatch.setattr(runner, "CheckpointOverrides", _recording_checkpoint_overrides)
+    monkeypatch.setattr(omni_requests, "_get_device_memory_bytes", lambda: 10**12)
+    monkeypatch.setattr(context, "_maybe_init_distributed", lambda: None)
+    monkeypatch.setattr(runner, "training_inferencer", lambda setup: captured_setup.append(setup) or _FakeOwner())
+
+    runner.create_inferencer(
+        OmniSetupOverrides(
+            checkpoint_path="s3://bucket/exp/checkpoints/iter_000010000",
+            experiment="exp",
+            output_dir=tmp_path / "out",
+            model_memory_bytes=64 * 2**30,
+            dp_shard_size=1,
+            cp_size=1,
+            cfgp_size=1,
+        )
+    )
+    assert len(forwarded) == 1
+    assert set(forwarded[0]) == {
+        "checkpoint_path",
+        "config_file",
+        "experiment",
+        "experiment_overrides",
+        "credential_path",
+        "checkpoint_cache_dir",
+        "use_ema_weights",
+        "lora_checkpoint_path",
+        "lora_credential_path",
+        "lora_weights_source",
+        "lora_rank",
+        "lora_alpha",
+        "lora_target_modules",
+        "lora_zero_init",
+    }
+    assert len(captured_setup) == 1
+    assert captured_setup[0].model_memory_bytes is None
+    assert captured_setup[0].build_lora_overlay_config() is None
+
+
+def test_create_inferencer_and_requests_reject_invalid_lora_combinations(
+    tmp_path: Path, pipeline: RecordingPipeline
+) -> None:
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+
+    # 1. HF published alias with LoRA rejected in create_inferencer else branch.
+    hf_setup = OmniSetupOverrides(
+        checkpoint_path="nvidia/Cosmos3-Nano",
+        output_dir=tmp_path / "out",
+        lora_checkpoint_path="/tmp/lora",
+    )
+    with pytest.raises(ValueError, match="LoRA DCP overlay"):
+        runner.create_inferencer(hf_setup)
+
+    # 2. Adopted executor with LoRA rejected in create_inferencer else branch.
+    with pytest.raises(ValueError, match="LoRA DCP overlay"):
+        runner.create_inferencer(hf_setup, executor=pipeline)
+
+    # 3. DCP + non-MODULE config_file rejected.
+    dcp_dir = tmp_path / "dcp_ckpt" / "model"
+    dcp_dir.mkdir(parents=True)
+    (dcp_dir / ".metadata").write_text("{}")
+    (dcp_dir / "part.distcp").touch()
+    non_module_cfg = tmp_path / "inference.json"
+    non_module_cfg.write_text("{}")
+    non_module_setup = OmniSetupOverrides(
+        checkpoint_path=str(dcp_dir.parent),
+        config_file=str(non_module_cfg),
+        output_dir=tmp_path / "out",
+        lora_checkpoint_path="/tmp/lora",
+    )
+    with pytest.raises(ValueError, match="LoRA DCP overlay"):
+        runner.create_inferencer(non_module_setup)
+
+    # 4. checkpoint_cache_dir / quantization_method / fsdp_cpu_offload / zero_init+path rejected at validation.
+    with pytest.raises(ValueError, match="checkpoint_cache_dir"):
+        OmniSetupOverrides(
+            checkpoint_path=str(dcp_dir.parent),
+            experiment="exp",
+            checkpoint_cache_dir=tmp_path / "cache",
+            lora_checkpoint_path="/tmp/lora",
+        )
+    with pytest.raises(ValueError, match="quantization_method"):
+        OmniSetupOverrides(
+            checkpoint_path=str(dcp_dir.parent),
+            experiment="exp",
+            quantization_method="fp8",
+            lora_checkpoint_path="/tmp/lora",
+        )
+    with pytest.raises(ValueError, match="fsdp_cpu_offload"):
+        OmniSetupOverrides(
+            checkpoint_path=str(dcp_dir.parent),
+            experiment="exp",
+            fsdp_cpu_offload=True,
+            lora_checkpoint_path="/tmp/lora",
+        )
+    with pytest.raises(ValueError, match="cannot be combined with lora_checkpoint_path"):
+        OmniSetupOverrides(
+            checkpoint_path=str(dcp_dir.parent),
+            experiment="exp",
+            lora_checkpoint_path="/tmp/lora",
+            lora_zero_init=True,
+        )
+    with pytest.raises(ValueError, match="attention_io_layout='replicated'"):
+        OmniSetupOverrides(
+            checkpoint_path=str(dcp_dir.parent),
+            experiment="exp",
+            cp_size=2,
+            attention_io_layout="replicated",
+            lora_checkpoint_path="/tmp/lora",
+        )
+
+    # Positional dataclass order: InferenceArgs appends lora_* after existing main fields.
+    from dataclasses import fields as dataclass_fields
+
+    arg_names = [f.name for f in dataclass_fields(runner.InferenceArgs)]
+    assert arg_names.index("sample") < arg_names.index("lora_checkpoint_path")
+
+
+def test_training_inferencer_enforces_post_transform_lora_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cosmos_framework.checkpoint.lora_overlay import LoRAOverlayConfig, LoRAOverlaySummary
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+    from cosmos_framework.runtime.manifests import mot_checkpoint
+    from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
+
+    dcp_dir = tmp_path / "dcp_ckpt" / "model"
+    dcp_dir.mkdir(parents=True)
+    (dcp_dir / ".metadata").write_text("{}")
+    (dcp_dir / "part.distcp").touch()
+
+    setup = OmniSetupOverrides(
+        checkpoint_path=str(dcp_dir.parent),
+        experiment="lora_exp",
+        output_dir=tmp_path / "out",
+        dp_shard_size=1,
+        cp_size=1,
+        cfgp_size=1,
+        use_torch_compile=False,
+        lora_checkpoint_path="/tmp/lora",
+    ).build_setup(world_size=1, local_world_size=1, device_memory_bytes=10**12)
+
+    class _DummyNet(torch.nn.Module):
+        def __init__(self, with_lora: bool, nonzero_b: bool) -> None:
+            super().__init__()
+            lin = torch.nn.Linear(4, 4, bias=False)
+            self.proj = LoraInjectedLinear(lin, rank=2, alpha=2.0) if with_lora else lin
+            if with_lora:
+                with torch.no_grad():
+                    self.proj.lora_B.weight.fill_(0.5 if nonzero_b else 0.0)
+
+    captured_overlay: list[LoRAOverlayConfig | None] = []
+
+    def _make_fake_loader(
+        *, summary: LoRAOverlaySummary | None, with_lora: bool, nonzero_b: bool
+    ) -> Callable[..., Any]:
+        def _fake_load(*args: Any, lora_overlay: LoRAOverlayConfig | None = None, **kwargs: Any) -> tuple[Any, Any]:
+            captured_overlay.append(lora_overlay)
+            pipe = SimpleNamespace(
+                net=_DummyNet(with_lora=with_lora, nonzero_b=nonzero_b),
+                config=SimpleNamespace(
+                    video_temporal_causal=False,
+                    teacher_forcing_kv_implementation="",
+                    resolution="256",
+                    input_caption_key="ai_caption",
+                ),
+                eval=lambda: None,
+                _lora_overlay_summary=summary,
+                device=torch.device("cpu"),
+            )
+            executor = SimpleNamespace(pipeline=pipe, device=torch.device("cpu"))
+            return executor, SimpleNamespace()
+
+        return _fake_load
+
+    monkeypatch.setattr(
+        "cosmos_framework.runtime.assembly.save_config",
+        lambda config, out_dir: None,
+    )
+    monkeypatch.setattr(
+        "cosmos_framework.runtime.assembly.project_inference_config",
+        lambda config: _snapshot(tmp_path).config,
+    )
+
+    # Missing summary -> RuntimeError
+    monkeypatch.setattr(
+        mot_checkpoint, "load_model_from_checkpoint", _make_fake_loader(summary=None, with_lora=True, nonzero_b=True)
+    )
+    with pytest.raises(RuntimeError, match="_lora_overlay_summary is missing"):
+        runner._training_inferencer(setup)
+
+    # Zero lora_B after setup -> RuntimeError
+    valid_summary = LoRAOverlaySummary(
+        checkpoint_path="/tmp/lora",
+        model_path="/tmp/lora/model",
+        weights_source_requested="auto",
+        weights_source="net",
+        lora_keys_loaded=2,
+        extra_keys_loaded=0,
+        lora_module_count=1,
+        lora_b_l2_norm=0.5,
+        metadata_verified=True,
+        load_seconds=0.01,
+    )
+    monkeypatch.setattr(
+        mot_checkpoint,
+        "load_model_from_checkpoint",
+        _make_fake_loader(summary=valid_summary, with_lora=True, nonzero_b=False),
+    )
+    with pytest.raises(RuntimeError, match="zero lora_B L2 norm"):
+        runner._training_inferencer(setup)
+
+    # Valid nonzero LoRA -> succeeds and forwards LoRAOverlayConfig
+    captured_overlay.clear()
+    monkeypatch.setattr(
+        mot_checkpoint,
+        "load_model_from_checkpoint",
+        _make_fake_loader(summary=valid_summary, with_lora=True, nonzero_b=True),
+    )
+    owner = runner._training_inferencer(setup)
+    assert captured_overlay == [LoRAOverlayConfig(checkpoint_path="/tmp/lora")]
+    assert owner.executor is not None
+    assert owner.executor.pipeline._lora_overlay_summary == valid_summary
 
 
 @pytest.mark.L0

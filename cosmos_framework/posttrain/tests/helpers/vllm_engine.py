@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import gc
 import importlib.util
-from pathlib import Path
 
 
 def require_routed_offload_patch() -> None:
@@ -19,12 +18,7 @@ def require_routed_offload_patch() -> None:
     if spec is None or spec.origin is None:
         pytest.skip("Requires vLLM with the routed-offload patch")
     try:
-        patch_vllm._apply_patch_set(
-            Path(spec.origin).parent.parent,
-            Path(patch_vllm.__file__).parent,
-            "vllm-0.30.0-routed-offload",
-            check=True,
-        )
+        patch_vllm.apply_patch(check=True, require_routed_offload=True)
     except (FileNotFoundError, RuntimeError) as exc:
         pytest.skip(f"Requires the vLLM 0.30.0 routed-offload patch: {exc}")
 

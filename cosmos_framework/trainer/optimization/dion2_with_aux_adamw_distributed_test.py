@@ -7,13 +7,14 @@ import datetime
 import math
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-import torch.multiprocessing as mp
 import torch.nn as nn
+from torch._inductor import config as inductor
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
@@ -24,14 +25,17 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from torch.multiprocessing.spawn import spawn
 
 pytest.importorskip("transformer_engine")
 
 from cosmos_framework.checkpoint.expert_layout import ExpertLayoutLoadPlanner
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import is_expert_weight
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
-from cosmos_framework.parallelism.strategies.mot import _expert_shard_placement_fn
+from cosmos_framework.parallelism.strategies.expert_parallel import expert_shard_placement_fn
 from cosmos_framework.runtime.launch import set_torch_compile_options
+from cosmos_framework.trainer.optimization import aux_optimizer_utils as aux
+from cosmos_framework.trainer.optimization import dion2_with_aux_adamw as dion
 from cosmos_framework.trainer.optimization.dion2_with_aux_adamw import (
     Dion2WithAuxAdamW,
     LogicalRowSplit,
@@ -460,8 +464,6 @@ def _expert_parallel_model(
     model.layers = nn.ModuleList()
     for layer in range(len(values) // 2):
         block = nn.Module()
-        block.mlp = nn.Module()
-        block.mlp.experts = nn.Module()  # the reasoner experts are not part of this model
         block.mlp_moe_gen = nn.Module()
         experts = nn.Module()
         for name, value in (("gate_up_proj", values[2 * layer]), ("down_proj", values[2 * layer + 1])):
@@ -477,7 +479,7 @@ def _expert_parallel_model(
             fully_shard(
                 block,
                 mesh=fsdp_mesh(parallel_dims),
-                shard_placement_fn=_expert_shard_placement_fn(block, parallel_dims.moe_mesh["dp_shard"]),
+                shard_placement_fn=expert_shard_placement_fn([experts], parallel_dims.moe_mesh["dp_shard"]),
                 reshard_after_forward=True,
             )
         model.layers.append(block)
@@ -511,8 +513,9 @@ def _expert_parallel_optimizer(model: nn.Module, *, dion2_hyperball: bool = Fals
     return optimizer
 
 
-def _run_expert_parallel_case(rank: int) -> None:
-    """Row-sharded experts (EP=2 x expert FSDP=2) must match the unsharded DION2 update."""
+def _run_expert_parallel_case(rank: int, *, dion2_hyperball: bool = False) -> None:
+    """Row-sharded experts (EP=2 x expert FSDP=2) must match the unsharded DION2 update, also with Hyperball,
+    whose per-expert norms then sum over the expert-FSDP group."""
     device = torch.device("cuda", rank)
     parallel_dims = ParallelDims(world_size=WORLD_SIZE, dp_shard=WORLD_SIZE, ep=2)
     parallel_dims.build_meshes(device_type="cuda")
@@ -530,8 +533,8 @@ def _run_expert_parallel_case(rank: int) -> None:
 
     distributed_model = _expert_parallel_model(values, dense, parallel_dims)
     reference_model = _expert_parallel_model(values, dense, None)
-    distributed_optimizer = _expert_parallel_optimizer(distributed_model)
-    reference_optimizer = _expert_parallel_optimizer(reference_model)
+    distributed_optimizer = _expert_parallel_optimizer(distributed_model, dion2_hyperball=dion2_hyperball)
+    reference_optimizer = _expert_parallel_optimizer(reference_model, dion2_hyperball=dion2_hyperball)
     # E_local=3 redistributed over 2 ranks is 4.5 whole matrices per pair, so a budget of
     # 9 groups two layers per NS round.
     assert [len(batch) for batch in distributed_optimizer._moe_megabatches] == [2, 1]
@@ -577,6 +580,12 @@ def _run_expert_parallel_case(rank: int) -> None:
         )
         if actual.ndim == 3:
             assert torch.equal(actual[1], after_first[idx][1]), names[idx]
+        if dion2_hyperball and actual.ndim == 3:
+            radius = distributed_optimizer.state[d_param]["hyperball_radius"]  # [E] or [E,2]
+            assert isinstance(radius, DTensor), names[idx]
+            torch.testing.assert_close(
+                radius.full_tensor(), reference_optimizer.state[r_param]["hyperball_radius"], msg=names[idx]
+            )
 
     # Muon orthogonalizes whole local expert matrices only: it rejects row-sharded experts at setup.
     with pytest.raises(NotImplementedError, match="Use Dion2WithAuxAdamW"):
@@ -584,10 +593,6 @@ def _run_expert_parallel_case(rank: int) -> None:
         MuonWithAuxAdamW(
             list(muon_model.parameters()), expert_param_keywords=("gate_up_proj", "down_proj")
         ).categorize_params(muon_model)
-
-    # Hyperball's per-expert radii use local matrix norms, which row slices break.
-    with pytest.raises(NotImplementedError, match="Hyperball does not support row-sharded"):
-        _expert_parallel_optimizer(_expert_parallel_model(values, dense, parallel_dims), dion2_hyperball=True)
 
 
 def _full_state(model: nn.Module, optimizer: Dion2WithAuxAdamW) -> dict[str, object]:
@@ -1039,8 +1044,9 @@ def _distributed_worker(rank: int, world_size: int, rendezvous_uri: str, cache_r
                 dion2_allgather_redistribute=True,
                 dion2_allgather_intra_group_size=3,
             )
-        # Row-sharded EP experts must follow the full optimizer update and state contract.
+        # Row-sharded EP experts must follow the full optimizer update and state contract, with and without Hyperball.
         _run_expert_parallel_case(rank)
+        _run_expert_parallel_case(rank, dion2_hyperball=True)
         # With EP == world size, Hyperball runs on whole local experts; its radii must checkpoint.
         _run_expert_parallel_hyperball_checkpoint_case(rank, Path(cache_root).parent / "ep_hyperball_checkpoint")
         # ... and their checkpoints must restore at another EP degree.
@@ -1057,7 +1063,7 @@ def _distributed_worker(rank: int, world_size: int, rendezvous_uri: str, cache_r
 def test_dion2_four_gpu_distributed_parity_and_edge_cases(tmp_path: Path) -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip("requires at least four CUDA devices")
-    mp.spawn(
+    spawn(
         _distributed_worker,
         args=(
             WORLD_SIZE,
@@ -1067,3 +1073,173 @@ def test_dion2_four_gpu_distributed_parity_and_edge_cases(tmp_path: Path) -> Non
         nprocs=WORLD_SIZE,
         join=True,
     )
+
+
+def _bitwise_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Check finite values including signed zero and the last mantissa bit."""
+    return (
+        left.shape == right.shape
+        and left.dtype == right.dtype
+        and bool(torch.isfinite(left).all())
+        and bool(torch.isfinite(right).all())
+        and torch.equal(
+            left.contiguous().reshape(-1).view(torch.uint8), right.contiguous().reshape(-1).view(torch.uint8)
+        )
+    )
+
+
+@torch.no_grad()
+def _run_deterministic_hsdp_case(mesh: DeviceMesh) -> None:
+    """Compare only equal shard coordinates, including delayed dense and inactive expert updates."""
+    replicas = mesh.get_group("dp_replicate")
+    shards = mesh.size(1)
+    torch.manual_seed(73)
+
+    class SplitQKV(nn.Module):
+        qkv_split_rows: tuple[int, ...] = (4, 2, 2)
+
+    net = SplitQKV()
+    net.qkv_proj = nn.Linear(8, 16, bias=False, device="cuda")  # [2*(4+2+2),8]
+    net.proj = nn.Linear(8, 9, bias=False, device="cuda")  # [9,8], uneven over two shards
+    net.down_proj = nn.Parameter(torch.randn(4, 8, 6, device="cuda"))  # [E,H,I]
+    # Row-sharded over dp_shard and replicated over dp_replicate: its norms sum partials across ranks.
+    net.row_experts = nn.Parameter(torch.randn(2, 8, 6, device="cuda"))  # [E,M,N]
+    for module in net.modules():
+        for name, param in module.named_parameters(recurse=False):
+            shard = Shard(1) if name == "row_experts" else Shard(0)
+            sharded = distribute_tensor(param.detach(), mesh, [Replicate(), shard])  # [*parameter_shape]
+            module.register_parameter(name, nn.Parameter(sharded))
+    opt = Dion2WithAuxAdamW(
+        net.parameters(),
+        lr=0.01,
+        weight_decay=0.0,
+        ns_coefficients="quintic",
+        deterministic_reductions=True,
+        dion2_hyperball=True,
+        split_fused_qkv=True,
+        expert_param_keywords=("down_proj", "row_experts"),
+        dion2_allgather_redistribute=True,
+        dion2_allgather_intra_group_size=1,
+    )
+    opt.categorize_params(net)
+    # A different graph history on one replica must not change the target update.
+    if mesh.get_local_rank("dp_replicate"):
+        aux.zeropower_via_newtonschulz_quintic(torch.ones(3, 8, 6, device="cuda"), deterministic=True)
+
+    params = {name: p for name, p in net.named_parameters() if isinstance(p, DTensor)}
+    assert set(params) == {"down_proj", "proj.weight", "qkv_proj.weight", "row_experts"}
+    assert (opt._expert_row_shard_spec(params["row_experts"]) is not None) == (shards > 1)
+    errors: list[str] = []
+    for step in range(2):
+        before = {name: p.to_local().clone() for name, p in params.items()}  # local shards
+        for name, p in params.items():
+            grad = torch.randn(p.shape, device="cuda")  # [*parameter_shape]
+            if name == "down_proj":
+                grad[0].zero_()  # [H,I], inactive only on the first shard
+            if name == "proj.weight" and step == 0:
+                p.grad = None
+            else:
+                p.grad = distribute_tensor(grad, mesh, p.placements)
+        with patch.object(dist, "all_gather_into_tensor", wraps=dist.all_gather_into_tensor) as gather:
+            opt.step()
+        # FP32 vector gathers initialize the radii once and retract the active weights every step.
+        norm_calls = [call for call in gather.call_args_list if call.args[1].ndim == 1]
+        expected_sizes = ([4, 3] if step == 0 else [4]) if shards > 1 else []
+        if [call.args[1].numel() for call in norm_calls] != expected_sizes:
+            errors.append(f"step {step}: unexpected norm gathers {len(norm_calls)}")
+        for name, p in params.items():
+            local = p.to_local()  # local shard
+            if name == "proj.weight" and _bitwise_equal(before[name], local) != (step == 0):
+                errors.append(f"step {step}: delayed update")
+            if (
+                name == "down_proj"
+                and mesh.get_local_rank("dp_shard") == 0
+                and not _bitwise_equal(before[name][0], local[0])
+            ):
+                errors.append(f"step {step}: inactive expert changed")
+            for key, value in (
+                ("weight", p),
+                ("momentum", opt.state[p]["momentum_buffer"]),
+                ("radius", opt.state[p]["hyperball_radius"]),
+            ):
+                shard = value.to_local() if isinstance(value, DTensor) else value
+                ref = shard.contiguous().clone()
+                dist.broadcast(ref, group=replicas, group_src=0)
+                if not _bitwise_equal(shard, ref):
+                    errors.append(f"step {step}: {name}.{key}")
+    # Finish all collectives before surfacing a rank-local error.
+    reports: list[list[str] | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(reports, errors)
+    assert not any(reports), reports
+
+
+def _deterministic_hsdp_worker(rank: int, root: str) -> None:
+    from torch._inductor.codegen.multi_kernel import MultiKernelCall
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    cache = Path(root) / f"rank{rank}"
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache / "inductor")
+    os.environ["TRITON_CACHE_DIR"] = str(cache / "triton")
+    set_torch_compile_options(recompile_limit=100, use_duck_shape=False)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=(Path(root) / "rendezvous").as_uri(), rank=rank, world_size=WORLD_SIZE)
+    try:
+        required = {
+            "deterministic": True,
+            "dynamic_scale_rblock": False,
+            "max_autotune": False,
+            "max_autotune_pointwise": False,
+            "max_autotune_gemm": False,
+            "coordinate_descent_tuning": False,
+            "combo_kernels_autotune": 0,
+            "benchmark_combo_kernel": False,
+            "triton.autotune_pointwise": False,
+            "triton.autotune_cublasLt": False,
+            "triton.multi_kernel": 0,
+            "benchmark_fusion": False,
+        }
+        outer = {key: (1 if type(value) is int else not value) for key, value in required.items()}
+        observed: list[dict[str, object]] = []
+
+        def record_mode(_graph: torch.fx.Graph) -> None:
+            config = inductor.get_config_copy()
+            observed.append({key: config[key] for key in required})
+
+        # Give different replicas opposite timing preferences if a tuner ever runs.
+        timings = (float(i if rank < 2 else 10000 - i) for i in range(1, 10000))
+        with (
+            inductor.patch({**outer, "pre_grad_custom_pass": record_mode}),
+            patch.object(CachingAutotuner, "bench", side_effect=timings) as bench,
+            patch.object(MultiKernelCall, "benchmark_sub_kernels") as multi,
+            patch.object(aux, "_deterministic_reduction", wraps=aux._deterministic_reduction) as kernels,
+            patch.object(dion, "_deterministic_reduction", wraps=dion._deterministic_reduction) as writeback,
+        ):
+            for shape in ((2, 2), (4, 1)):
+                _run_deterministic_hsdp_case(
+                    init_device_mesh("cuda", shape, mesh_dim_names=("dp_replicate", "dp_shard"))
+                )
+            config = inductor.get_config_copy()
+            assert {key: config[key] for key in required} == outer
+        bench.assert_not_called()
+        multi.assert_not_called()
+        assert {call.args[0] for call in kernels.call_args_list + writeback.call_args_list} == {
+            aux._compute_pre_ns_update_impl,
+            aux._compute_pre_ns_updates_and_pack_impl,
+            aux._quintic_impl,
+            dion._apply_dion2_distributed_updates_impl,
+            aux._compute_pre_ns_update_moe_expert_impl,
+            aux._apply_stacked_expert_updates,
+        }
+        assert observed and all(options == required for options in observed), observed
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.L1
+@pytest.mark.GPU
+@pytest.mark.serial
+def test_dion2_deterministic_hsdp(tmp_path: Path) -> None:
+    """Exercise all six selective graphs with cold, rank-private compiler caches."""
+    if torch.cuda.device_count() < WORLD_SIZE:
+        pytest.skip("requires at least four CUDA devices")
+    spawn(_deterministic_hsdp_worker, args=(str(tmp_path),), nprocs=WORLD_SIZE, join=True)

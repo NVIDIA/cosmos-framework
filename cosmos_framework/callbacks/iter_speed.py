@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 from cosmos_framework.parallelism.context import is_rank0
 from cosmos_framework.runtime.io import easy_io
 from cosmos_framework.runtime.logging import log
-from cosmos_framework.runtime.profiling.method_timer import MethodTimer
+from cosmos_framework.runtime.profiling.method_timer import BackwardSpanTimer, MethodTimer
 
 # Packed length of this rank's batch, written by ``_PackingMetrics.attach_to`` in
 # projects.cosmos3.cosmos3.datasets.joint_dataloader. Absent for loaders that do not
@@ -43,10 +43,18 @@ class IterSpeed(EveryN):
         hit_thres (int): Number of iterations to wait before logging.
         save_s3 (bool): Whether to save to S3.
         save_s3_every_log_n (int): Save to S3 every n log iterations, which means save_s3_every_log_n n * every_n global iterations.
+        phase_timers (bool): Time the phases the pipeline names in ``phase_timing_targets()`` (e.g. the reasoner's
+            sound and vision encoders and decoder, forward and backward) and report each one's mean and max.
     """
 
     def __init__(
-        self, *args: Any, hit_thres: int = 5, save_s3: bool = True, save_s3_every_log_n: int = 10, **kwargs: Any
+        self,
+        *args: Any,
+        hit_thres: int = 5,
+        save_s3: bool = True,
+        save_s3_every_log_n: int = 10,
+        phase_timers: bool = True,
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.time = None
@@ -72,6 +80,13 @@ class IterSpeed(EveryN):
         # step, oldest first. Reset to `[]` every window in ``every_n_impl``.
         self._vae_sec_per_step: list[float] = []
         self._prepare_data_sec_per_step: list[float] = []
+        # Per-phase GPU timers (encoders, decoder, exchanges; forward and backward) for pipelines that name their
+        # phases with ``phase_timing_targets()``. Same per-step series and window reduction as the timers above,
+        # except that they are armed at each training step's start rather than right after the previous read, so
+        # a validation pass between two steps is not counted.
+        self.phase_timers = phase_timers
+        self._phase_timers: dict[str, MethodTimer | BackwardSpanTimer] = {}
+        self._phase_sec_per_step: dict[str, list[float]] = {}
 
     def _restore_timers(self) -> None:
         """Undo both monkeypatches and drop the timers. Idempotent.
@@ -91,6 +106,12 @@ class IterSpeed(EveryN):
                 timer.restore()
         self._vae_timer = None
         self._prepare_data_timer = None
+        # Several phase timers can wrap the same method, each capturing the one installed before it, so they are
+        # undone newest first.
+        for phase_timer in reversed(list(self._phase_timers.values())):
+            phase_timer.restore()
+        self._phase_timers = {}
+        self._phase_sec_per_step = {}
         # Readings belonging to a finished run; a fresh start must not report them, and
         # ``_reduce_step_series`` requires the series length to match across ranks.
         self._vae_sec_per_step = []
@@ -110,6 +131,35 @@ class IterSpeed(EveryN):
         if hasattr(executor, "_prepare_training_data"):
             self._prepare_data_timer = MethodTimer(executor, "_prepare_training_data")
             self._prepare_data_timer.reset()
+        targets = getattr(model, "phase_timing_targets", None)
+        if self.phase_timers and callable(targets) and torch.cuda.is_available():
+            # Installed identically on every rank (the pipeline class decides), so every rank reduces the same
+            # phases in the same order in ``every_n_impl``.
+            forward, backward = targets()
+            for name, (owner, method_name) in forward.items():
+                self._phase_timers[name] = MethodTimer(owner, method_name)
+            for name, (start, end) in backward.items():
+                self._phase_timers[name] = BackwardSpanTimer(start, end)
+            self._phase_sec_per_step = {name: [] for name in self._phase_timers}
+
+    def on_training_step_start(self, model: PipelineBase, data: dict[str, Tensor], iteration: int = 0) -> None:
+        # The trainer calls this once per micro-step but ``on_training_step_end`` once per optimizer update, so the
+        # timers are armed only at an update's first micro-step and sum its micro-steps (MethodTimer sums its calls;
+        # BackwardSpanTimer sums its backward calls).
+        if getattr(self.trainer, "grad_accum_iter", 0) != 0:
+            return
+        for phase_timer in self._phase_timers.values():
+            phase_timer.reset()
+
+    def on_before_backward(self, model: PipelineBase, loss: Tensor, iteration: int = 0) -> None:
+        for phase_timer in self._phase_timers.values():
+            if isinstance(phase_timer, BackwardSpanTimer):
+                phase_timer.backward_begin()
+
+    def on_after_backward(self, model: PipelineBase, iteration: int = 0) -> None:
+        for phase_timer in self._phase_timers.values():
+            if isinstance(phase_timer, BackwardSpanTimer):
+                phase_timer.backward_finish()
 
     def on_train_end(self, model: PipelineBase, iteration: int = 0) -> None:
         # Leaves the model exactly as it was found. Post-training work that calls
@@ -167,6 +217,16 @@ class IterSpeed(EveryN):
             self._prepare_data_timer.reset()
             if record:
                 self._prepare_data_sec_per_step.append(sec)
+        # Re-armed in ``on_training_step_start``, not here: see ``__init__``. Backward spans are read first: each
+        # waits for its backward call's last event, after which every forward event of the step, recorded earlier
+        # on the same stream, has completed too.
+        phase_order = sorted(
+            self._phase_timers, key=lambda name: not isinstance(self._phase_timers[name], BackwardSpanTimer)
+        )
+        for name in phase_order:
+            sec = self._phase_timers[name].stop_and_read_ms() / 1000.0
+            if record:
+                self._phase_sec_per_step[name].append(sec)
 
     def on_training_step_batch_end(
         self,
@@ -249,6 +309,37 @@ class IterSpeed(EveryN):
         avg_of_max = maxed.mean().item()
         global_avg = (summed.sum() / (world_size * n)).item()
         return avg_of_max, global_avg
+
+    @staticmethod
+    def _reduce_step_series_group(series: dict[str, list[float]]) -> dict[str, tuple[float, float] | None]:
+        """:meth:`_reduce_step_series` of several series at once: one SUM and one MAX ``all_reduce`` and one host
+        read for the whole group, instead of two collectives and two reads per series.
+
+        Every series must have the same length (one entry per recorded step) and every rank must pass the same
+        names in the same order, as the phase timers are installed identically on every rank.
+        """
+        if not series:
+            return {}
+        names = list(series)
+        n = len(series[names[0]])
+        if any(len(values) != n for values in series.values()):
+            raise ValueError("Grouped step series must have the same length")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        local = torch.tensor([series[name] for name in names], dtype=torch.float64, device=device)  # [P,n]
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+            if n == 0:
+                return dict.fromkeys(names)
+            averages = local.mean(dim=1).tolist()
+            return {name: (avg, avg) for name, avg in zip(names, averages, strict=True)}
+        world_size = torch.distributed.get_world_size()
+        summed = local.clone()
+        torch.distributed.all_reduce(summed, op=torch.distributed.ReduceOp.SUM)
+        maxed = local.clone()
+        torch.distributed.all_reduce(maxed, op=torch.distributed.ReduceOp.MAX)
+        if n == 0:
+            return dict.fromkeys(names)
+        avg_of_max, global_avg = torch.stack((maxed.mean(dim=1), summed.sum(dim=1) / (world_size * n))).tolist()
+        return {name: (avg_of_max[i], global_avg[i]) for i, name in enumerate(names)}
 
     @staticmethod
     def _summary_stats(name: str, summary: tuple[float, float] | None, iter_speed: float) -> dict[str, float]:
@@ -341,6 +432,8 @@ class IterSpeed(EveryN):
         prepare_data_summary = self._reduce_step_series(self._prepare_data_sec_per_step)
         self._vae_sec_per_step = []
         self._prepare_data_sec_per_step = []
+        phase_summaries = self._reduce_step_series_group(self._phase_sec_per_step)
+        self._phase_sec_per_step = {name: [] for name in self._phase_sec_per_step}
 
         if self.time is None:
             self.time = time.time()
@@ -375,11 +468,19 @@ class IterSpeed(EveryN):
         )
         vae_suffix = self._summary_suffix("vae_encode", vae_stats)
         prepare_data_suffix = self._summary_suffix("prepare_data", prepare_data_stats)
+        phase_stats: dict[str, float] = {}
+        phase_suffix = ""
+        for name, summary in phase_summaries.items():
+            stats = self._summary_stats(name, summary, iter_speed)
+            phase_stats |= stats
+            phase_suffix += self._summary_suffix(name, stats)
         log.info(
             f"{iteration} : iter_speed {iter_speed:.2f} seconds per iteration | "
             f"Loss: {loss.detach().item():.4f}"
             f"{tokens_suffix}{vae_suffix}{prepare_data_suffix}",
         )
+        if phase_suffix:
+            log.info(f"{iteration} : GPU time per phase{phase_suffix}")
 
         per_sample_batch_counter = dict()
         # for VFM
@@ -434,6 +535,7 @@ class IterSpeed(EveryN):
                 | {f"timer/{name}": value for name, value in token_stats.items()}
                 | {f"timer/{name}": value for name, value in vae_stats.items()}
                 | {f"timer/{name}": value for name, value in prepare_data_stats.items()}
+                | {f"timer/{name}": value for name, value in phase_stats.items()}
                 | per_sample_batch_counter,
                 step=iteration,
             )

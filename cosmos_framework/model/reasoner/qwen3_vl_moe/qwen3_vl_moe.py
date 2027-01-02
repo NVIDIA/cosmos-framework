@@ -550,6 +550,8 @@ class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
     _record_stats_fn: Callable[["Qwen3VLMoeTextSparseMoeBlock", MoERouting], None]
     # ``run_shared_expert``, or its compiled form under expert parallelism.
     _shared_expert_fn: Callable[[SharedExpert, torch.Tensor], torch.Tensor]
+    # Compiled one by one around the experts under expert parallelism (``ExpertParallelRegionCompiler``).
+    _ep_compiled_regions: tuple[str, ...] = ("_route_fn", "_record_stats_fn", "_shared_expert_fn")
 
     def __init__(
         self,
@@ -854,6 +856,11 @@ class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
         if self._records_routing_stats():
             self._record_stats_fn(self, routing)
 
+        # The shared expert runs before the experts, so that under expert parallelism its work is queued ahead of
+        # the token dispatch and overlaps the exchange, instead of waiting for the combine.
+        shared_out = (
+            None if self.shared_expert is None else self._shared_expert_fn(self.shared_expert, routing.hidden_states)
+        )  # [num_tokens,hidden_size] or None
         routed_out = self.experts(
             hidden_states=routing.hidden_states,
             topk_scores=routing.expert_weights,
@@ -862,8 +869,7 @@ class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
             token_mask=token_mask,
         )  # [num_tokens,hidden_size]
 
-        if self.shared_expert is not None:
-            shared_out = self._shared_expert_fn(self.shared_expert, routing.hidden_states)  # [num_tokens,hidden_size]
+        if shared_out is not None:
             routed_out = routed_out + shared_out  # [num_tokens,hidden_size]
 
         return routed_out, routing.lbl_metadata

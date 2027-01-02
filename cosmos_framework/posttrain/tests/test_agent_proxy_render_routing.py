@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib.metadata
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 
+from cosmos_framework.posttrain.roles.rollout.serving import engines as routing
 from cosmos_framework.posttrain.roles.rollout.serving import identity
 from cosmos_framework.posttrain.roles.rollout.serving.config import ServingConfig
 from cosmos_framework.posttrain.roles.rollout.serving.engines import EnginePool
@@ -116,6 +118,55 @@ def test_a_timed_out_render_moves_the_session_once_and_suspends_its_engine() -> 
     asyncio.run(run())
 
 
+def test_recovery_probe_survives_waiter_cancellation_and_stops_on_shutdown() -> None:
+    async def run() -> None:
+        engines = Engines(["a", "b"])
+        entered, release = asyncio.Event(), asyncio.Event()
+        probes: list[str] = []
+
+        async def identity_check(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/v1/agent/identity"
+            probes.append(request.url.host)
+            entered.set()
+            await release.wait()
+            return engines(request)
+
+        async with (
+            asyncio.timeout(2),
+            httpx.AsyncClient(transport=httpx.MockTransport(engines)) as data,
+            httpx.AsyncClient(transport=httpx.MockTransport(identity_check)) as health,
+        ):
+            pool = EnginePool(data, ("http://a", "http://b"), "r", 5, health_client=health)
+            release.set()
+            await pool.start()
+            assert probes == ["a", "b"]
+            release.clear()
+            entered.clear()
+            pool.suspend(pool.urls[0])
+            first = asyncio.create_task(pool.qualified_url(0))
+            await entered.wait()
+            second = asyncio.create_task(pool.assign("s", replica=0))
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert await pool.healthy_indices() == [1]
+            release.set()
+            assert await second and probes == ["a", "b", "a"]
+            assert (await pool.route("s").render(_request()))["engine"] == "a"
+
+            release.clear()
+            entered.clear()
+            pool.suspend(pool.urls[0])
+            pending = asyncio.create_task(pool.qualified_url(0))
+            await entered.wait()
+            await pool.close()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(run())
+
+
 def test_concurrent_renders_timing_out_on_one_engine_move_the_session_once() -> None:
     """A continuation's two renders both time out on its engine: the first moves the session and suspends that
     engine, the second follows the move instead of suspending the engine the session moved to."""
@@ -145,6 +196,80 @@ def test_concurrent_renders_timing_out_on_one_engine_move_the_session_once() -> 
         assert [result["engine"] for result in results] == ["b", "b"]
         assert sorted(engines.renders) == ["a", "a", "b", "b"]
         assert pool.renderers["s"] == "http://b" and pool.suspended == {"http://a"}
+
+    asyncio.run(run())
+
+
+def test_render_transients_share_a_bounded_budget_and_keep_tq_headers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from cosmos_framework.posttrain.roles.rollout.serving.proxy import _render_route
+    from cosmos_framework.posttrain.tests.helpers.trajectory_handover import handover_session
+
+    monkeypatch.setattr(routing, "_RENDER_RETRY_DELAYS", (0.0,) * len(routing._RENDER_RETRY_DELAYS))
+
+    async def run() -> None:
+        engines = Engines(["a", "b"])
+        failures: list[int | httpx.HTTPError] = []
+        bodies: list[bytes] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/render"):
+                assert request.headers[routing.HEADER] == "collection"
+                assert request.headers[routing.SFT_HEADER] == "1"
+                assert request.headers[routing.DECODED_HEADER] == "1"
+                bodies.append(request.content)
+                if failures:
+                    fault = failures.pop(0)
+                    if isinstance(fault, httpx.HTTPError):
+                        raise fault from ConnectionResetError(errno.ECONNRESET, "private detail")
+                    return httpx.Response(fault, text="private response")
+            return engines(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            pool = EnginePool(client, ("http://a", "http://b"), "r", 5)
+            await pool.start()
+            assert await pool.assign("session")
+            session = handover_session(
+                {"purpose": "training", "tq_collection": "collection", "tq_sft": True, "rl_decoded_images": True},
+                session_id="session",
+            )
+            route = _render_route(pool, session, generation=True)
+            failures.extend([httpx.ReadError(""), 429, 502])
+            assert (await route.render(_request(images=1)))["engine"] == "a"
+            assert len(bodies) == 4 and len(set(bodies)) == 1
+            assert [a.get("status") for a in route.renders] == [None, 429, 502, None]
+            assert "ReadError/ConnectionResetError" in caplog.text and f"errno={errno.ECONNRESET}" in caplog.text
+            assert "session=session renderer=a attempt=3" in caplog.text and "retries=3" in caplog.text
+            assert "private" not in caplog.text and "base64" not in caplog.text
+
+            # A timeout can move the session but cannot reset the transient retry count.
+            failures.extend([500, httpx.ReadTimeout(""), 503, 504])
+            with pytest.raises(httpx.HTTPStatusError) as caught:
+                await route.render(_request())
+            assert caught.value.response.status_code == 504 and len(bodies) == 8
+            assert pool.renderers["session"] == "http://b"
+            failures.append(400)
+            with pytest.raises(httpx.HTTPStatusError) as caught:
+                await route.render(_request())
+            assert caught.value.response.status_code == 400 and len(bodies) == 9
+
+            # No request reached b. Retry locally without suspending b or moving the session.
+            failures.append(httpx.PoolTimeout("render pool full"))
+            assert (await route.render(_request()))["engine"] == "b"
+            assert pool.suspended == {"http://a"} and route.renders[-2]["error"] == "PoolTimeout"
+
+            # The total deadline covers even a transport that never answers.
+            async def stalled(request: httpx.Request) -> httpx.Response:
+                await asyncio.Future()
+                raise AssertionError("unexpected response")
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as blocked:
+                pool.client = blocked
+                pool.render_timeout = 0.01
+                with pytest.raises(httpx.ReadTimeout, match="deadline"):
+                    await asyncio.wait_for(route.render(_request()), 1)
+                assert "Render deadline exceeded proxy=0 session=session renderer=b" in caplog.text
 
     asyncio.run(run())
 
@@ -260,6 +385,16 @@ def test_engine_identity_digests_what_the_engine_loaded(tmp_path: Path, monkeypa
     assert identity.engine_identity(*_engine(model, None, "tokenizer template", routed_experts=True))[
         "return_routed_experts"
     ]
+    with monkeypatch.context() as patch:
+        patch.setenv("POSTTRAIN_R3_TARGET_GROUP", "1")
+        patch.setenv("POSTTRAIN_R3_SKIP_DECODE", "0")
+        patch.setenv("POSTTRAIN_R3_NUMA", "0")
+        recorded = identity.engine_identity(*_engine(model, None, "template", routed_experts=True))
+        assert recorded["r3_optimizations"] == {
+            "r3_snapshot_target_group_only": True,
+            "r3_skip_decode_snapshot": False,
+            "engine_core_numa_affinity": False,
+        }
     # The family's --chat-template is what renders; otherwise the tokenizer's own.
     assert (
         identity.engine_identity(*_engine(model, None, "other"))["chat_template_sha256"] != base["chat_template_sha256"]
@@ -313,6 +448,91 @@ def test_sessions_render_on_their_own_engines_through_the_public_proxy(agent_mod
             assert record["renders"][-1]["finished_at"] <= record["prepare_finished_at"] <= record["started_at"]
             assert all("error" not in attempt and attempt["media_parts"] == 0 for attempt in record["renders"])
     assert len(set(engines)) == 3  # new sessions take the engines in turn
+
+
+def test_training_retries_only_the_failed_render_before_each_generation(
+    agent_model: AgentModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(routing, "_RENDER_RETRY_DELAYS", (0.0,) * len(routing._RENDER_RETRY_DELAYS))
+
+    async def run() -> None:
+        async with proxy_harness(agent_model, tmp_path, weight_updates=True) as harness:
+            await harness.publish(4)
+            path = "/v1/chat/completions"
+            # Drop a render response after the engine has already prepared the prompt.
+            lost: list[bytes] = []
+            fail_next = False
+            render_status: int | None = None
+
+            async def lose_response(response: httpx.Response) -> None:
+                nonlocal fail_next
+                if response.request.url.path != path + "/render":
+                    return
+                if render_status is not None:
+                    response.status_code = render_status
+                if fail_next:
+                    fail_next = False
+                    lost.append(response.request.content)
+                    raise httpx.ReadError("", request=response.request)
+
+            harness.app.state.proxy.engines.event_hooks["response"].append(lose_response)
+            for agent, turns in (("direct-generate", 1), ("regression", 2)):
+                session, headers = await harness.open("training", agent=agent)
+                body: dict = request_body("chat", stream=False)
+                if agent == "direct-generate":
+                    body.pop("tools")
+                    body["tool_choice"] = "none"
+                for turn in range(turns):
+                    fail_next = turn == turns - 1
+                    response = await harness.client.post(path, json=body, headers=headers)
+                    assert response.status_code == 200, response.text
+                    reply = response.json()["choices"][0]["message"]
+                    body["messages"] = [
+                        *body["messages"],
+                        {key: value for key, value in reply.items() if value is not None},
+                        {"role": "user", "content": "Next."},
+                    ]
+                assert (await harness.action(session, "seal"))["requests"] == turns
+                trace = (await harness.trajectory(session, parts=("segments", "requests")))["trace.json"]
+                assert isinstance(trace, dict) and trace["complete"] and len(trace["requests"]) == turns
+                assert [a.get("error") for a in trace["requests"][-1]["renders"]].count("ReadError") == 1
+            assert len(lost) == 2 and len(harness.requests) == 3
+
+            # Eval owns recovery, and a 502 from generation itself must not trigger another sample.
+            _, headers = await harness.open("evaluation")
+            fail_next = True
+            response = await harness.client.post(path, json=request_body("chat", stream=False), headers=headers)
+            assert response.status_code == 502 and response.json()["error"]["message"] == "ReadError"
+            assert len(harness.requests) == 3
+            _, headers = await harness.open("training")
+            harness.reject = (502, {"error": {"message": "generation failed", "code": 502}})
+            response = await harness.client.post(path, json=request_body("chat", stream=False), headers=headers)
+            assert response.status_code == 502 and len(harness.requests) == 4
+
+            # Exhausted renderer throttling must not count as an invalid prompt.
+            render_status = 429
+            before = len(harness.renders)
+            session, headers = await harness.open("training")
+            response = await harness.client.post(path, json=request_body("chat", stream=False), headers=headers)
+            assert response.status_code == 429 and len(harness.renders) - before == 4
+            summary = await harness.summary(session)
+            assert summary["requests"] == summary["rejected_requests"] == 0 and not summary["inflight"]
+            assert len(harness.requests) == 4
+
+            # Only Direct Eval passes these transient statuses through for recovery on resume.
+            for render_status in (408, 429):
+                for agent in ("direct-generate", "regression"):
+                    session, headers = await harness.open("evaluation", agent=agent)
+                    before = len(harness.renders)
+                    response = await harness.client.post(path, json=request_body("chat", stream=False), headers=headers)
+                    direct = agent == "direct-generate"
+                    assert response.status_code == (render_status if direct else 400)
+                    assert len(harness.renders) == before + 1 and len(harness.requests) == 4
+                    summary = await harness.summary(session)
+                    assert summary["requests"] == summary["generated_tokens"] == summary["received_output_tokens"] == 0
+                    assert summary["rejected_requests"] == int(not direct) and not summary["inflight"]
+
+    asyncio.run(run())
 
 
 def test_training_serving_refuses_an_engine_recording_other_logprobs() -> None:

@@ -149,6 +149,7 @@ except ImportError:
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN
+from cosmos_framework.callbacks.moe_callback_utils import first_dtensor_device_mesh, tower_moe_block
 from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 if TYPE_CHECKING:
@@ -275,6 +276,8 @@ def compute_moe_stability_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
     Qwen3VLMoeTextSparseMoeBlock (e.g. dense layers when decoder_sparse_step > 1).
     Actual model layer indices are preserved so W&B keys (layer_000, layer_042, ...)
     always refer to the correct transformer layer regardless of MoE sparsity pattern.
+    A tower the model was built without (e.g. no und pathway when the generator is paired
+    with an external reasoner) is omitted from the result.
 
     Returns a dict: tower -> {
         "layer_indices":             list[int]                — actual model layer positions
@@ -290,8 +293,7 @@ def compute_moe_stability_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
     with torch.no_grad():
         num_layers = len(vfm.language_model.model.layers)
 
-        example_weight = vfm.language_model.model.layers[0].self_attn.q_proj.weight
-        device_mesh = example_weight.device_mesh if isinstance(example_weight, DTensor) else None
+        device_mesh = first_dtensor_device_mesh(vfm.language_model.model.layers)
 
         if device_mesh is None:
             return {}
@@ -317,10 +319,11 @@ def compute_moe_stability_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
             for layer_idx in range(num_layers):
                 layer_module = vfm.language_model.model.layers[layer_idx]
                 # "und" tower uses layer.mlp; "gen" tower uses layer.mlp_moe_gen.
-                # Both attributes exist on every layer (set in unified_mot.py), but only
-                # layers where (layer_idx+1) % decoder_sparse_step == 0 are MoE blocks.
-                mlp_module = layer_module.mlp if tower == "und" else getattr(layer_module, "mlp_moe_gen", None)
-                if not isinstance(mlp_module, Qwen3VLMoeTextSparseMoeBlock):
+                # Either attribute is absent when the model is built without that tower's
+                # pathway (set in unified_mot.py), and only layers where
+                # (layer_idx+1) % decoder_sparse_step == 0 are MoE blocks.
+                mlp_module = tower_moe_block(layer_module, tower)
+                if mlp_module is None:
                     continue
 
                 total_tokens_per_expert = _allreduce(mlp_module.get_stability_tokens_per_expert(reset=True))
@@ -393,8 +396,8 @@ def compute_loss_free_bias_metrics(vfm: torch.nn.Module) -> dict[str, torch.Tens
 
     with torch.no_grad():
         for layer_idx, layer in enumerate(vfm.language_model.model.layers):
-            mlp = getattr(layer, "mlp_moe_gen", None)
-            if not isinstance(mlp, Qwen3VLMoeTextSparseMoeBlock):
+            mlp = tower_moe_block(layer, "gen")
+            if mlp is None:
                 continue
             config = mlp.aux_loss_free_load_balancing_config
             if not config.enabled:

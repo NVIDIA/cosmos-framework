@@ -15,6 +15,7 @@ from cosmos_framework.model.attention.flash4.checks import flash4_attention_chec
 from cosmos_framework.model.attention.hf_attention_cosmos import hf_attention_cosmos
 from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.runtime.manifests.reasoner_patches import (
+    _VISION_ATTENTION_WARMUP_SHAPES,
     patch_qwen3_vl_vision_varlen_attention,
     warm_up_qwen3_vl_vision_attention,
 )
@@ -57,6 +58,9 @@ def test_warm_up_compiles_every_fa4_variant_of_the_vision_attention(flash4_only:
         fa4._flash_attn_bwd.compile_cache,
         fa4._bwd_preprocess.compile_cache,
         fa4._bwd_postprocess_convert.compile_cache,
+        # Helpers of the batch-lookup aid FA4 adds above BIN_BATCH_SEARCH_THRESH (256) frames.
+        fa4._compute_tile_cumsum.compile_cache,
+        fa4._compute_blocks_to_batch.compile_cache,
     ]
     # The warm-up reads only module geometry, so the tower stays on the meta device.
     with torch.device("meta"):
@@ -69,13 +73,21 @@ def test_warm_up_compiles_every_fa4_variant_of_the_vision_attention(flash4_only:
     attention = tower.blocks[0].attn
     device = torch.device("cuda", torch.cuda.current_device())
     rng_state = torch.cuda.get_rng_state(device)
-    assert warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([tower]), device) == 3
+    assert warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([tower]), device) == len(
+        _VISION_ATTENTION_WARMUP_SHAPES
+    )
     assert torch.equal(torch.cuda.get_rng_state(device), rng_state), "the warm-up consumed the default CUDA RNG"
     compiled = [set(cache.cache) for cache in caches]
 
     # Frame lengths on both sides of each kernel boundary, single and packed, as text-only, image and video packs
-    # produce them, forward and backward.
-    for lengths in ([256], [100], [128], [129], [200, 150], [257], [1024, 576], [4096], [64] * 20, [1]):
+    # produce them, forward and backward; and the same longest frames in packs of 256 and over 256 frames (FA4's
+    # BIN_BATCH_SEARCH_THRESH), as a long video in one rank's span produces them.
+    many = [[64] * 256, [64] * 257, [4] * 299 + [128], [4] * 299 + [129], [256] + [16] * 300] + [
+        [4] * 299 + [257],
+        [1024] + [64] * 400,
+        [4096] + [4] * 299,
+    ]
+    for lengths in ([256], [100], [128], [129], [200, 150], [257], [1024, 576], [4096], [64] * 20, [1], *many):
         total = sum(lengths)
         query, key, value = (
             torch.randn(1, 16, total, 72, device=device, dtype=torch.bfloat16, requires_grad=True) for _ in range(3)

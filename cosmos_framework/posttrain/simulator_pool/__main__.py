@@ -64,11 +64,16 @@ def main() -> None:
     parser.add_argument(
         "--starts-at-once", type=int, help="simulators that may be starting at the same time (default: all)"
     )
+    parser.add_argument(
+        "--start-attempts", type=int, default=2, help="times a simulator is started before its request fails"
+    )
     arguments = parser.parse_args()
     token = os.environ.get("SIMULATOR_POOL_TOKEN") or None
     if arguments.status:
         print(client.table(client.status(arguments.status.rstrip("/"), token=token)))
         return
+    if arguments.start_attempts < 1:
+        parser.error("--start-attempts must be at least 1")
     if token is None:
         say("SIMULATOR_POOL_TOKEN is not set: listening on 127.0.0.1 only")
     if not arguments.root:
@@ -89,12 +94,19 @@ def main() -> None:
         host=arguments.host or (address_toward(arguments.join) if arguments.join else None),
         release_timeout=arguments.release_timeout,
         start_timeout=arguments.start_timeout,
+        start_attempts=arguments.start_attempts,
         starts_at_once=arguments.starts_at_once,
         worker_group=arguments.worker_group,
     )
     say(
         f"worker on {worker.host}, port {port}, simulators from port {worker.first_port}; GPU memory in MiB: "
-        f"{worker.total_mib}" + (f"; {arguments.starts_at_once} starting at once" if arguments.starts_at_once else "")
+        f"{worker.total_mib}; CPU memory in MiB: {worker.cpu_memory_mib}"
+        + (f"; {arguments.starts_at_once} starting at once" if arguments.starts_at_once else "")
+        + (
+            f"; {arguments.start_attempts} start attempts"
+            if arguments.start_attempts != parser.get_default("start_attempts")
+            else ""
+        )
     )
     try:
         if arguments.join:  # the pool is elsewhere: serve the worker to it, and stop when it is gone
@@ -107,7 +119,7 @@ def main() -> None:
 
             def register() -> None:
                 own = registration(worker, "this process")
-                pool.register(own["url"], worker, own["gpus"], worker_group=own["worker_group"], held=own["held"], readings=own["readings"])  # fmt: skip
+                pool.register(own["url"], worker, own["gpus"], worker_group=own["worker_group"], held=own["held"], readings=own["readings"], cpu_memory_mib=own["cpu_memory_mib"], held_cpu_memory_mib=own["held_cpu_memory_mib"])  # fmt: skip
 
             threading.Thread(target=keep_registered, args=(register,), name="register", daemon=True).start()
             serve(pool_api(pool, token), port, token).serve_forever()

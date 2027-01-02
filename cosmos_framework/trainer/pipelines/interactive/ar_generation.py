@@ -500,6 +500,7 @@ class InteractiveARGenerationOps:
         num_frames: int | None,
         distilled_num_steps: int | None,
         schedule_frame_idx: int | None = None,
+        sigma_max: float = 80.0,
     ) -> torch.Tensor:  # [B,N_tokens_flat]
         """Run the configured AR sampler for one frame or synchronized chunk."""
         if sampler_mode == "distilled":
@@ -536,7 +537,7 @@ class InteractiveARGenerationOps:
                 x0_fn,
                 initial_noise,
                 num_steps=num_steps,
-                sigma_max=80.0,
+                sigma_max=sigma_max,
                 sigma_min=0.002,
                 solver_option="2ab",
             )  # [B,N_tokens_flat]

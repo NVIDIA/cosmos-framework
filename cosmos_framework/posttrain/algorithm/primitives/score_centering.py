@@ -32,6 +32,8 @@ from typing import Any
 
 import torch
 
+from cosmos_framework.posttrain.algorithm.primitives.policy_gradient import bounded_importance_weight
+
 SCORE_CENTERING_COMPOSE: tuple[str, ...] = ("none", "tis", "mis")
 # Tail masses are floored here (README ``eps``): ``1 − Σ_H p`` is a small difference of O(1) numbers.
 SCORE_CENTERING_TAIL_EPS = 1e-6
@@ -79,14 +81,13 @@ def resolve_score_centering(cfg: Any) -> ScoreCenteringSpec | None:
 
 
 def importance_weight(ratio: torch.Tensor, spec: ScoreCenteringSpec) -> torch.Tensor:  # ratio: [...], returns [...]
-    """``f(r)`` for ``r = p/q``: identity-free ``1`` (none), ``min(r, c)`` (TIS), ``r·1[lo ≤ r ≤ hi]`` (MIS)."""
-    if spec.compose == "none":
-        return torch.ones_like(ratio)
-    if spec.compose == "tis":
-        return ratio.clamp_max(spec.tis_clip)
-    if spec.compose == "mis":
-        return torch.where((ratio >= spec.mis_low) & (ratio <= spec.mis_high), ratio, torch.zeros_like(ratio))
-    raise ValueError(f"unknown score_centering compose {spec.compose!r}")
+    """``f(r)`` for ``r = p/q``: identity-free ``1`` (none), ``min(r, c)`` (TIS), ``r·1[lo ≤ r ≤ hi]`` (MIS).
+    The same ``f`` weights ``rl.behavior_correction`` (``policy_gradient.bounded_importance_weight``)."""
+    if spec.compose not in SCORE_CENTERING_COMPOSE:
+        raise ValueError(f"unknown score_centering compose {spec.compose!r}")
+    return bounded_importance_weight(
+        ratio, spec.compose, tis_clip=spec.tis_clip, mis_low=spec.mis_low, mis_high=spec.mis_high
+    )
 
 
 @dataclass(frozen=True)

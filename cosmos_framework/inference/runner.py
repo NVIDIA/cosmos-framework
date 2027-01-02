@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import math
 import os
 import shutil
 import subprocess
@@ -17,8 +18,16 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import tyro
 
 from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
+from cosmos_framework.checkpoint.lora_overlay import LoRAOverlayConfig, LoRAWeightsSource
 from cosmos_framework.inference.batched_cfg_policy import BatchedCfgMode
-from cosmos_framework.inference.inferencer import Inferencer, validate_pass_options, validate_sampler
+from cosmos_framework.inference.inferencer import (
+    Inferencer,
+    _rank_world_size,
+    require_matching_inference_mesh,
+    sync_distributed_errors,
+    validate_pass_options,
+    validate_sampler,
+)
 from cosmos_framework.inference.loading.catalog import PUBLIC_MODELS
 from cosmos_framework.inference.loading.catalog import flat_export_base as flat_export_base_of_document
 from cosmos_framework.inference.loading.mot import MoEBackendChoice
@@ -50,9 +59,20 @@ if TYPE_CHECKING:
     from cosmos_framework.contracts.inference import InferenceExecutionPort
 
 
+def _lora_overlay_from_setup(setup: object) -> LoRAOverlayConfig | None:
+    """Return the ``LoRAOverlayConfig`` a setup asks for, or ``None``; a setup object without
+    ``build_lora_overlay_config`` asks for none."""
+    builder = getattr(setup, "build_lora_overlay_config", None)
+    if not callable(builder):
+        return None
+    result = builder()
+    return result if isinstance(result, LoRAOverlayConfig) else None
+
+
 def _training_inferencer(setup: OmniSetupArgs, *, experiment_module: str | None = None) -> Inferencer:
     """Adopt the public checkpoint loader's executor without constructing a second model."""
     import attrs
+    import torch
 
     from cosmos_framework.checkpoint.registrations import register_checkpoints
     from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
@@ -63,7 +83,9 @@ def _training_inferencer(setup: OmniSetupArgs, *, experiment_module: str | None 
     )
     from cosmos_framework.runtime.assembly import project_inference_config, save_config
     from cosmos_framework.runtime.manifests.mot_checkpoint import load_model_from_checkpoint
+    from cosmos_framework.runtime.transforms.lora import count_lora_modules, lora_b_l2_norm
 
+    lora_overlay = _lora_overlay_from_setup(setup)
     replica_size = setup.cp_size * setup.cfgp_size
     compile_config = compile_config_from_switches(
         use_torch_compile=setup.use_torch_compile,
@@ -120,6 +142,7 @@ def _training_inferencer(setup: OmniSetupArgs, *, experiment_module: str | None 
         use_cache_checkpoint=setup.checkpoint_cache_dir is not None,
         cache_checkpoint_rootdir=str(setup.checkpoint_cache_dir or ""),
         load_lidar_tokenizer=setup.sample_overrides.joint_generation is not False,
+        lora_overlay=lora_overlay,
         experiment_module=experiment_module,
         moe_backend=setup.moe_backend,
     )
@@ -127,6 +150,20 @@ def _training_inferencer(setup: OmniSetupArgs, *, experiment_module: str | None 
     # The checkpoint must load plain Linear parameters before the optional NVFP4 conversion.
     if hasattr(executor.pipeline, "maybe_convert_linears_to_nvfp4"):
         executor.pipeline.maybe_convert_linears_to_nvfp4()
+    if lora_overlay is not None:
+        # Post-transform invariant: confirm LoRA overlay completed and no subsequent transform stripped adapters.
+        overlay_summary = getattr(executor.pipeline, "_lora_overlay_summary", None)
+        if overlay_summary is None:
+            raise RuntimeError("LoRA overlay was requested, but executor.pipeline._lora_overlay_summary is missing.")
+        vfm_net = getattr(executor.pipeline, "net", None)
+        if isinstance(vfm_net, torch.nn.Module):
+            if count_lora_modules(vfm_net) == 0:
+                raise RuntimeError("LoRA adapters are absent from executor.pipeline.net after inference setup.")
+            b_norm = lora_b_l2_norm(vfm_net)
+            if not math.isfinite(b_norm):
+                raise RuntimeError(f"Loaded LoRA adapters have non-finite lora_B L2 norm ({b_norm!r}) after setup.")
+            if not lora_overlay.zero_init and not lora_overlay.allow_zero_lora_b and b_norm == 0.0:
+                raise RuntimeError("Loaded LoRA adapters have zero lora_B L2 norm after inference setup.")
     save_config(config, setup.output_dir)
     from cosmos_framework.inference.loading.compile import apply_causal_multiview_compiler_settings
     from cosmos_framework.inference.loading.pipeline import install_loaded_post_saturation_mode
@@ -287,6 +324,7 @@ def create_inferencer(
     executor: InferenceExecutionPort | None = None,
     flat_export_base: str | None = None,
     experiment_module: str | None = None,
+    input_paths: list[Path] | None = None,
 ) -> Inferencer:
     """Use the original checkpoint-type dispatch for resident and file-based callers.
 
@@ -340,6 +378,13 @@ def create_inferencer(
             credential_path=setup.credential_path,
             checkpoint_cache_dir=setup.checkpoint_cache_dir,
             use_ema_weights=setup.use_ema_weights,
+            lora_checkpoint_path=setup.lora_checkpoint_path,
+            lora_credential_path=setup.lora_credential_path,
+            lora_weights_source=setup.lora_weights_source,
+            lora_rank=setup.lora_rank,
+            lora_alpha=setup.lora_alpha,
+            lora_target_modules=setup.lora_target_modules,
+            lora_zero_init=setup.lora_zero_init,
         ).build_checkpoint(checkpoints={})
     if checkpoint is not None and isinstance(setup, OmniSetupOverrides):
         setup = setup.model_copy(update=checkpoint.model_dump())
@@ -357,8 +402,35 @@ def create_inferencer(
                 "revision, device and local_files_only are not applied on this route."
             )
         _maybe_init_distributed()
-        if isinstance(setup, OmniSetupOverrides):
-            setup = setup.build_setup()
+        with sync_distributed_errors():
+            # The native loader constructs its mesh before Inferencer.run reads the files.
+            # With explicit CFG and sample skipping, check the fixed mesh against admitted requests.
+            defer_radar_check = input_paths is not None and setup.skip_invalid_samples and setup.cfgp_size > 1
+            radar_requested = False
+            if not defer_radar_check:
+                radar_requested = setup.sample_overrides.requests_radar()
+                if (
+                    not radar_requested
+                    and input_paths is not None
+                    and (setup.cfgp_size != 1 or setup.use_torch_compile)
+                ):
+                    radar_requested = any(
+                        request.requests_radar()
+                        for request in OmniSampleOverrides.from_files(input_paths, overrides=setup.sample_overrides)
+                    )
+            if isinstance(setup, OmniSetupOverrides):
+                setup = setup.build_setup(
+                    resolve_native_radar_mesh=radar_requested, experiment_module=experiment_module
+                )
+            elif radar_requested or input_paths is None:
+                setup = setup.resolve_native_radar_mesh(
+                    radar_requested=radar_requested,
+                    world_size=_rank_world_size()[1],
+                    experiment_module=experiment_module,
+                )
+        require_matching_inference_mesh(
+            (setup.dp_shard_size, setup.dp_replicate_size, setup.cp_size, setup.cfgp_size, setup.ep_size)
+        )
         owner = (
             training_inferencer(setup, experiment_module=experiment_module)
             if experiment_module is not None
@@ -366,6 +438,11 @@ def create_inferencer(
         )
         owner.parallelism_preset = parallelism_preset
     else:
+        if _lora_overlay_from_setup(setup) is not None:
+            raise ValueError(
+                "LoRA DCP overlay (lora_checkpoint_path / lora_zero_init) is only supported on the "
+                "training DCP MODULE recipe loader without an adopted executor."
+            )
         # Resolved legacy setups may pin a different repository/subfolder/revision than the public alias.
         if (
             executor is None
@@ -492,6 +569,13 @@ def run_inference(
     compiled_region: CompiledRegion = "all",
     compile_dynamic: bool = True,
     ar_post_saturation_mode: ARPostSaturationMode = "default",
+    lora_checkpoint_path: str | None = None,
+    lora_credential_path: str | None = None,
+    lora_weights_source: LoRAWeightsSource = "auto",
+    lora_rank: int | None = None,
+    lora_alpha: float | None = None,
+    lora_target_modules: str | None = None,
+    lora_zero_init: bool = False,
 ) -> list[SampleOutputs]:
     """Run requests through the Inferencer lifecycle owner.
 
@@ -519,6 +603,13 @@ def run_inference(
         credential_path=credential_path,
         checkpoint_cache_dir=checkpoint_cache_dir,
         use_ema_weights=use_ema_weights,
+        lora_checkpoint_path=lora_checkpoint_path,
+        lora_credential_path=lora_credential_path,
+        lora_weights_source=lora_weights_source,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lora_target_modules=lora_target_modules,
+        lora_zero_init=lora_zero_init,
         model_size=model_size,
         sample_overrides=sample_overrides or OmniSampleOverrides(),
         parallelism_preset=parallelism_preset,
@@ -575,6 +666,7 @@ def run_inference(
         local_files_only=local_files_only,
         executor=pipeline,
         flat_export_base=flat_export_base,
+        input_paths=input_paths,
     )
     if getattr(owner, "_config_view", None) is not None:
         # These values have already been consumed by the loader; config_view is authoritative for requests.
@@ -794,6 +886,21 @@ class InferenceArgs:
     Omitting this flag keeps the sample JSON value, which defaults to disabled.
     """
     sample: tyro.conf.OmitArgPrefixes[OmniSampleOverrides] = field(default_factory=OmniSampleOverrides)
+    lora_checkpoint_path: Training[str | None] = None
+    """Optional trainable-only LoRA DCP checkpoint directory (local or s3://) overlaid onto checkpoint_path."""
+    lora_credential_path: Training[str | None] = None
+    """Optional S3 credentials file for lora_checkpoint_path (defaults to credential_path)."""
+    lora_weights_source: Training[LoRAWeightsSource] = "auto"
+    """Namespace to load from lora_checkpoint_path: 'auto' (follows base EMA preference), 'net', or 'net_ema'."""
+    lora_rank: Training[int | None] = None
+    """Optional LoRA rank override (defaults to the experiment / pipeline config value)."""
+    lora_alpha: Training[float | None] = None
+    """Optional LoRA alpha override (defaults to the experiment / pipeline config value)."""
+    lora_target_modules: Training[str | None] = None
+    """Optional comma-separated LoRA target modules override."""
+    lora_zero_init: Training[bool] = False
+    """Inject zero-initialized LoRA adapters (lora_B = 0) without loading an adapter checkpoint; the adapters then add
+    nothing to the base model."""
 
 
 def init_cli_logging(output_dir: Path) -> None:
@@ -847,6 +954,13 @@ def main() -> None:
         checkpoint_cache_dir=args.checkpoint_cache_dir,
         flat_export_base=args.flat_export_base,
         use_ema_weights=args.use_ema_weights,
+        lora_checkpoint_path=args.lora_checkpoint_path,
+        lora_credential_path=args.lora_credential_path,
+        lora_weights_source=args.lora_weights_source,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_target_modules=args.lora_target_modules,
+        lora_zero_init=args.lora_zero_init,
         model_size=args.model_size,
         revision=args.revision,
         config_file=args.config_file,

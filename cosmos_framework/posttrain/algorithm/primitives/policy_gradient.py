@@ -24,6 +24,9 @@ SEQUENCE_LOG_RATIO_CLAMP_MAX = 10.0
 # Sampled estimators of the reference KL penalty: ``k3 = exp(z) - z - 1`` (verl ``low_var_kl``) and
 # ``k2 = z**2 / 2`` (verl ``mse``), with ``z = log pi_ref - log pi_theta``.
 KL_ESTIMATORS: tuple[str, ...] = ("k3", "k2")
+# ``behavior_weight`` clamps log(pi_old / mu) here before exp(): a larger ratio would only be truncated or masked, and
+# the clamp keeps the weight and its statistics finite.
+BEHAVIOR_LOG_RATIO_CLAMP = 20.0
 
 
 def sequence_sums(
@@ -45,29 +48,29 @@ def sequence_sums(
 
 def sequence_mean_log_ratio(
     current: torch.Tensor,
-    behavior: torch.Tensor,
+    anchor: torch.Tensor,
     token_counts: torch.Tensor,
-) -> torch.Tensor:  # current/behavior: [N], token_counts: [B], returns [B] (detached)
+) -> torch.Tensor:  # current/anchor: [N], token_counts: [B], returns [B] (detached)
     """Per-sequence mean of the token log-ratios, z_i = (1/L_i) Σ_t (log π_θ − log π_old).
 
-    Subtract FIRST, then reduce: ``mean(current) - mean(behavior)`` cancels catastrophically because
+    Subtract FIRST, then reduce: ``mean(current) - mean(anchor)`` cancels catastrophically because
     each side is O(1..10) per token while the difference is O(1e-4..1e-3). An empty span (L_i == 0)
     yields 0, i.e. a ratio of exactly 1. Detached: this is the statistic GSPO clips on and the
     diagnostic both levels report; the gradient path is built by ``sequence_log_ratio``.
     """
     with torch.no_grad():
-        delta = current - behavior  # [N]
+        delta = current - anchor  # [N]
         lengths = token_counts.to(delta.dtype).clamp_min(1)  # [B]
         return sequence_sums(delta, token_counts) / lengths  # [B]
 
 
 def sequence_log_ratio(
     current: torch.Tensor,
-    behavior: torch.Tensor,
+    anchor: torch.Tensor,
     token_counts: torch.Tensor,
     *,
     clamp_max: float = SEQUENCE_LOG_RATIO_CLAMP_MAX,
-) -> torch.Tensor:  # current/behavior: [N], token_counts: [B], returns [N]
+) -> torch.Tensor:  # current/anchor: [N], token_counts: [B], returns [N]
     """GSPO's sequence-level log-ratio, broadcast to every token of its response.
 
     Value: every token of response i carries ``z_i = mean_t(log π_θ − log π_old)`` over that
@@ -89,7 +92,7 @@ def sequence_log_ratio(
     other side is benign (loss and gradient go to 0 for A > 0; the clipped branch is selected for
     A < 0), so there is no lower clamp.
     """
-    seq_mean = sequence_mean_log_ratio(current, behavior, token_counts)  # [B]
+    seq_mean = sequence_mean_log_ratio(current, anchor, token_counts)  # [B]
     per_token_mean = torch.repeat_interleave(seq_mean, token_counts)  # [N]
     log_ratio = per_token_mean + (current - current.detach())  # [N]
     return torch.clamp(log_ratio, max=clamp_max)  # [N]
@@ -97,17 +100,17 @@ def sequence_log_ratio(
 
 def sampled_k3_penalty(
     log_reference: torch.Tensor,
-    log_behavior: torch.Tensor,
+    log_current: torch.Tensor,
     *,
     log_ratio_limit: float | None = TOKEN_LOG_RATIO_CLAMP,
     coeff_clamp: float | None = None,
     value_clamp: float | None = None,
 ) -> torch.Tensor:  # log probabilities: [N], returns [N]
-    """Return the sampled K3 penalty ``exp(z) - z - 1`` for ``z=log_reference-log_behavior``.
+    """Return the sampled K3 penalty ``exp(z) - z - 1`` for ``z=log_reference-log_current``.
 
     ``coeff_clamp`` bounds the penalty's GRADIENT without touching its VALUE (``None`` = off, the
     exact estimator, bit-identical to before the knob existed). The exact derivative
-    ``d k3 / d log_behavior = 1 - exp(z)`` is unbounded below inside the ``log_ratio_limit`` band
+    ``d k3 / d log_current = 1 - exp(z)`` is unbounded below inside the ``log_ratio_limit`` band
     (−4.85e8 just inside ±20 nats), so one token whose reference forward disagrees with the policy
     forward by a few nats — routing nondeterminism on a sparse-MoE policy, not policy drift — can own
     the whole step's gradient and the clip norm's budget. With ``coeff_clamp = c`` the returned tensor
@@ -120,7 +123,7 @@ def sampled_k3_penalty(
     ``value_clamp = c`` bounds the penalty's VALUE instead, verl's ``low_var_kl`` (``clamp(k3, -10, 10)``): a
     token past it contributes ``c`` and no gradient. The two bounds are exclusive.
     """
-    delta = log_reference - log_behavior  # [N]
+    delta = log_reference - log_current  # [N]
     if log_ratio_limit is not None:
         delta = delta.clamp(min=-log_ratio_limit, max=log_ratio_limit)  # [N]
     k3 = torch.expm1(delta) - delta  # [N]
@@ -145,13 +148,13 @@ def sampled_k3_penalty(
 
 def sampled_k2_penalty(
     log_reference: torch.Tensor,
-    log_behavior: torch.Tensor,
+    log_current: torch.Tensor,
     *,
     log_ratio_limit: float | None = TOKEN_LOG_RATIO_CLAMP,
 ) -> torch.Tensor:  # log probabilities: [N], returns [N]
-    """Return the sampled K2 penalty ``z**2 / 2`` for ``z=log_reference-log_behavior``.
+    """Return the sampled K2 penalty ``z**2 / 2`` for ``z=log_reference-log_current``.
 
-    Its derivative ``d k2 / d log_behavior = -z`` is linear in the log-ratio, so a token whose
+    Its derivative ``d k2 / d log_current = -z`` is linear in the log-ratio, so a token whose
     reference forward disagrees with the policy forward by a few nats (MoE routing nondeterminism)
     contributes a coefficient of a few units rather than K3's ``1 - exp(z)``; it needs no gradient
     bound. ``log_ratio_limit`` clamps ``z`` as for K3, which also zeroes the gradient beyond it.
@@ -160,15 +163,61 @@ def sampled_k2_penalty(
     grad is not. In fact, k3 estimator's grad is unbiased estimation of grad of forward KL, see e.g.,
     https://arxiv.org/pdf/2506.09477
     """
-    delta = log_reference - log_behavior  # [N]
+    delta = log_reference - log_current  # [N]
     if log_ratio_limit is not None:
         delta = delta.clamp(min=-log_ratio_limit, max=log_ratio_limit)  # [N]
     return 0.5 * delta.square()  # [N]
 
 
+def bounded_importance_weight(
+    ratio: torch.Tensor, mode: str, *, tis_clip: float, mis_low: float, mis_high: float
+) -> torch.Tensor:  # ratio: [...], returns [...]
+    """``f(r)`` of ``config.rl.IMPORTANCE_WEIGHT_MODES``, shared by score centering and ``behavior_weight``:
+    ``1`` (none), ``min(r, tis_clip)`` (tis), ``r * 1[mis_low <= r <= mis_high]`` (mis)."""
+    if mode == "none":
+        return torch.ones_like(ratio)
+    if mode == "tis":
+        return ratio.clamp_max(tis_clip)
+    if mode == "mis":
+        return torch.where((ratio >= mis_low) & (ratio <= mis_high), ratio, torch.zeros_like(ratio))
+    raise ValueError(f"importance weight mode must be none|tis|mis, got {mode!r}")
+
+
+def behavior_weight(
+    anchor: torch.Tensor,
+    rollout_logprob: torch.Tensor,
+    mode: str,
+    *,
+    tis_clip: float,
+    mis_low: float,
+    mis_high: float,
+    stats: dict[str, float] | None = None,
+) -> torch.Tensor:  # anchor: [N], rollout_logprob: [N], returns [N]
+    """The detached per-token weight ``bounded_importance_weight(pi_old / mu)`` of ``rl.behavior_correction``.
+
+    ``anchor`` is log pi_old of each trained token (the ``anchor`` of ``clipped_policy_gradient_loss``; the
+    correction is refused when the anchor is mu itself), ``rollout_logprob`` its sampling log-probability mu.
+    ``stats`` gains ``behavior_weight_sum``, ``behavior_weight_max`` and ``behavior_truncated_count`` (tis: r above
+    the ceiling) or ``behavior_masked_count`` (mis: r outside the band).
+    """
+    if mode not in ("tis", "mis"):
+        raise ValueError(f"behavior correction must be 'tis' or 'mis', got {mode!r}")
+    log_ratio = (anchor.detach().float() - rollout_logprob.detach().float()).clamp(
+        -BEHAVIOR_LOG_RATIO_CLAMP, BEHAVIOR_LOG_RATIO_CLAMP
+    )  # [N]
+    ratio = log_ratio.exp()  # [N]
+    weight = bounded_importance_weight(ratio, mode, tis_clip=tis_clip, mis_low=mis_low, mis_high=mis_high)  # [N]
+    if stats is not None:
+        changed = ratio > tis_clip if mode == "tis" else (ratio < mis_low) | (ratio > mis_high)  # [N]
+        stats["behavior_weight_sum"] = float(weight.sum())
+        stats["behavior_weight_max"] = float(weight.max()) if weight.numel() else 0.0
+        stats["behavior_truncated_count" if mode == "tis" else "behavior_masked_count"] = float(changed.sum())
+    return weight.to(anchor.dtype)  # [N]
+
+
 def clipped_policy_gradient_loss(
     current: torch.Tensor,
-    behavior: torch.Tensor,
+    anchor: torch.Tensor,
     advantage: torch.Tensor,
     eps_low: float,
     eps_high: float,
@@ -178,6 +227,7 @@ def clipped_policy_gradient_loss(
     stats: dict | None = None,
     log_ratio_limit: float | None = TOKEN_LOG_RATIO_CLAMP,
     *,
+    surrogate: str = "clipped",
     importance_sampling_level: str = "token",
     token_counts: torch.Tensor | None = None,
     kl_coeff_clamp: float | None = None,
@@ -185,10 +235,20 @@ def clipped_policy_gradient_loss(
     kl_estimator: str = "k3",
     token_weight: torch.Tensor | None = None,
     centering: torch.Tensor | None = None,
-) -> torch.Tensor:  # current/behavior/advantage/reference/token_weight/centering: [N], token_counts: [B], returns [N]
+) -> torch.Tensor:  # current/anchor/advantage/reference/token_weight/centering: [N], token_counts: [B], returns [N]
     """Compute the clipped surrogate, optional dual clip, and reference KL at token or sequence level.
 
-    ``behavior=current.detach()`` gives the on-policy policy-gradient estimator. A negative
+    ``surrogate="cispo"`` clips the detached token importance weight multiplying the live score.
+    Its gradient remains active outside the band for either sign of the advantage. Clip counts
+    then measure changed weights, including tokens with zero advantage. The default uses PPO's
+    pessimistic branch and counts changed losses.
+
+    ``anchor`` is the log-probability the ratio and its clip are taken against: pi_old, or the
+    sampling log-probability mu when the caller uses rollout logprobs for the loss. It is not the
+    behavior policy in general; the correction from mu to pi_old is ``behavior_weight``,
+    passed in as ``token_weight``.
+
+    ``anchor=current.detach()`` gives the on-policy policy-gradient estimator. A negative
     epsilon disables that side of the clip, matching cosmos-rl. A positive ``lower_bound_ratio``
     caps the unbounded negative-advantage branch; ``None`` disables it.
 
@@ -229,6 +289,10 @@ def clipped_policy_gradient_loss(
     changed token) and ``seq_log_ratio_abs_sum`` (Σ_i |z_i| over responses, the magnitude GSPO's
     clip compares against ``ln(1±ε)``; at token level it previews what a sequence ratio would see).
     """
+    if surrogate not in ("clipped", "cispo"):
+        raise ValueError(f"unknown policy gradient surrogate {surrogate!r}")
+    if surrogate == "cispo" and (importance_sampling_level != "token" or lower_bound_ratio is not None):
+        raise ValueError("CISPO requires token importance sampling without dual clip")
     if importance_sampling_level not in IMPORTANCE_SAMPLING_LEVELS:
         raise ValueError(
             f"importance_sampling_level must be one of {IMPORTANCE_SAMPLING_LEVELS}, got {importance_sampling_level!r}"
@@ -245,9 +309,9 @@ def clipped_policy_gradient_loss(
                 "importance_sampling_level='sequence' takes no dual-clip bound: GSPO defines none, so pass "
                 f"lower_bound_ratio=None instead of {lower_bound_ratio!r}"
             )
-        log_ratio = sequence_log_ratio(current, behavior, token_counts)  # [N]
+        log_ratio = sequence_log_ratio(current, anchor, token_counts)  # [N]
     else:
-        log_ratio = current - behavior  # [N]
+        log_ratio = current - anchor  # [N]
         if log_ratio_limit is not None:
             log_ratio = log_ratio.clamp(min=-log_ratio_limit, max=log_ratio_limit)  # [N]
     ratio = torch.exp(log_ratio)  # [N]
@@ -257,24 +321,27 @@ def clipped_policy_gradient_loss(
         clipped = ratio  # [N]
     else:
         clipped = torch.clamp(ratio, min=min_clipped, max=max_clipped)  # [N]
-    loss = -torch.min(ratio * advantage, clipped * advantage)  # [N]
-    if lower_bound_ratio is not None:
-        loss = torch.where(
-            advantage < 0,
-            torch.min(-lower_bound_ratio * advantage, loss),
-            loss,
-        )  # [N]
+    if surrogate == "cispo":
+        loss = -advantage * clipped.detach() * current  # [N]
+    else:
+        loss = -torch.min(ratio * advantage, clipped * advantage)  # [N]
+        if lower_bound_ratio is not None:
+            loss = torch.where(
+                advantage < 0,
+                torch.min(-lower_bound_ratio * advantage, loss),
+                loss,
+            )  # [N]
     if stats is not None:
         with torch.no_grad():
-            # "Did the clip CHANGE this token's loss", not "was the ratio out of band". Band
-            # membership over-counts: where torch.min selects the UNCLIPPED term the clamp is inert,
+            # CISPO counts changed weights. For PPO, counting out-of-band ratios over-counts:
+            # where torch.min selects the UNCLIPPED term the clamp is inert,
             # so counting it reports a trust region doing work it is not. Exact inequality is right —
             # where nothing clipped, loss == -(ratio * advantage); this also picks up the dual-clip
             # branch for free, since that too rewrites loss. Computed BEFORE the KL term is folded in
             # (the KL would make every token differ). SUMS, never rank-local means: a mean here
             # becomes a mean-of-means after the cross-rank reduction, so the caller forms the ratio
             # (Σcount/Σtokens) after reduction instead.
-            changed = loss != -(ratio * advantage)  # [N]
+            changed = clipped != ratio if surrogate == "cispo" else loss != -(ratio * advantage)  # [N]
             stats["clip_count"] = float(changed.sum())
             stats["ratio_absdev_sum"] = float((ratio - 1.0).abs().sum())
             if token_counts is not None:
@@ -283,7 +350,7 @@ def clipped_policy_gradient_loss(
                 # at token level it says how many responses the token clip touched at all.
                 stats["seq_clip_count"] = float((sequence_sums(changed.to(ratio.dtype), token_counts) > 0).sum())
                 stats["seq_log_ratio_abs_sum"] = float(
-                    sequence_mean_log_ratio(current, behavior, token_counts).abs().sum()
+                    sequence_mean_log_ratio(current, anchor, token_counts).abs().sum()
                 )
     if token_weight is not None:
         if token_weight.shape != loss.shape:

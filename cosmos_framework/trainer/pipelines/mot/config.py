@@ -205,10 +205,10 @@ class RectifiedFlowInferenceConfig:
     # Radar's own UniPC sampling shift at inference (inference only; training is unchanged). None keeps
     # radar on the sampler's shared grid, exactly as before. Set, the radar entries of each sample step on
     # their own grid: the same base steps warped by this shift instead of the vision shift, with the radar
-    # tokens' timestep embedding following that grid. Set, it applies to every radar-bearing batch, which
-    # must then sample with UniPC and carry radar in every sample; batches without radar are unaffected.
-    # Override with model.config.rectified_flow_inference_config.shift_radar=<S>, or per request with
-    # ``shift_radar`` (inference CLI / OmniSampleArgs), which takes precedence. The gain is empirical: training
+    # tokens' timestep embedding following that grid. This config applies to bidirectional radar batches,
+    # which must then sample with UniPC and carry radar in every sample. A request's ``shift_radar`` takes
+    # precedence. Causal radar inference uses the shared shift unless the request sets ``shift_radar``.
+    # The gain is empirical: training
     # keeps radar on the shared grid, so sampling sees (camera, radar) timestep pairs training never saw, and the
     # KPI evidence is from the legacy radar DiT only. A config-level value also applies to the training-time
     # every_n_draw_sample sampling, which uses the same executor.
@@ -388,6 +388,12 @@ class MoTPipelineConfig:
     lora_rank: int = 16
     lora_alpha: int = 32
     lora_target_modules: str = "q_proj_moe_gen,k_proj_moe_gen,v_proj_moe_gen,o_proj_moe_gen"
+    # Per-expert LoRA on the stacked routed experts (gate_up_proj / down_proj are [num_experts, ...]
+    # parameters, not nn.Linear). Used only for path-qualified entries of `lora_target_modules` that
+    # name an experts module, e.g. "mlp_moe_gen.experts". The rank must be a multiple of 8;
+    # scale = alpha / rank.
+    lora_expert_rank: int = 0
+    lora_expert_alpha: float = 0.0
 
     # Rectified flow configs
     rectified_flow_training_config: RectifiedFlowTrainingConfig = attrs.field(factory=RectifiedFlowTrainingConfig)
@@ -556,6 +562,11 @@ class MoTPipelineConfig:
     # backbone).  Generation-pathway (``_moe_gen``) and VFM heads are saved /
     # loaded as usual.
     exclude_reasoner_weights_from_checkpoint: bool = False
+
+    # Optional per-layer generator-side text attention value scaling (``TextValueScale`` in
+    # ``model/mot/network.py``). Mapping with ``s0`` (per-layer positive finite floats) and
+    # ``parameterization`` ("fixed", "exp", or "linear"). None disables text value scaling.
+    text_value_scaling: dict[str, Any] | None = None
 
 
 @attrs.define(slots=False)

@@ -31,6 +31,10 @@ export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-/tmp/vllm_$cache_identity}"
 
 eval "$ray_env" || exit $?
 eval "$runtime_env" || exit $?
+# Only the Ray-owned GPU steps have a private writable container per node.
+if [[ -n "${posttrain_gpu_job:-}" && "${POSTTRAIN_TQ_CACHE_PHYSICAL_CORES:-0}" == 1 ]]; then
+  python -m cosmos_framework.posttrain.storage.patch.patch_transfer_queue || exit $?
+fi
 # Capture discovery before eval: eval alone would hide a failed command substitution.
 if [ "${POSTTRAIN_NIXL_AUTO:-0}" = 1 ]; then
   posttrain_nixl_env=$(python -m cosmos_framework.posttrain.utils.ucx_devices) || exit $?
@@ -38,5 +42,20 @@ if [ "${POSTTRAIN_NIXL_AUTO:-0}" = 1 ]; then
   unset posttrain_nixl_env
 elif [ -z "${POSTTRAIN_NIXL_AUTO:-}" ]; then
   echo "WARNING: POSTTRAIN_NIXL_AUTO is not set. For NIXL workloads, pass --env POSTTRAIN_NIXL_AUTO=1 to discover node-local RDMA devices and avoid TCP fallback; see cosmos_framework/posttrain/docs/howto/multinode.md." >&2
+fi
+if [[ -n "${posttrain_gpu_job:-}" && -n "${AGENT_GRPO_MODEL_PATH:-}" ]]; then
+  [[ "$posttrain_gpu_job" =~ ^[0-9]+$ && "${SLURM_JOB_ID:-$posttrain_gpu_job}" == "$posttrain_gpu_job" ]] || exit 2
+  export SLURM_JOB_ID="$posttrain_gpu_job"
+  # Activation can set Lustre paths. Install the node workspace after all site
+  # overrides, immediately before starting Ray, preserving the site's EXIT trap.
+  if exports=$(python -m cosmos_framework.posttrain.utils.compiler_cache enter); then
+    (
+      eval "$exports" || exit $?
+      trap 'python -m cosmos_framework.posttrain.utils.compiler_cache leave' EXIT
+      eval "$payload"
+    )
+    exit $?
+  fi
+  echo "WARNING: node-local compiler cache unavailable on $(hostname), keeping the original cache roots" >&2
 fi
 eval "$payload"

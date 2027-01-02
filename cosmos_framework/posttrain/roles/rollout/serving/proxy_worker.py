@@ -32,7 +32,7 @@ def main() -> None:
     parser.add_argument("--ready", required=True, help="Where this worker records its endpoint")
     parser.add_argument("--socket", help="Optional Unix domain socket path instead of a loopback TCP port")
     parser.add_argument("--admission-fd", type=int, help="Inherited gate for a multi-process training service")
-    parser.add_argument("--load-fd", type=int, help="Inherited shared engine load table for single-turn routing")
+    parser.add_argument("--load-fd", type=int, help="Inherited shared engine load table for replica routing")
     args = parser.parse_args()
     config = ServingConfig.load(args.config)
     gate = SharedAdmission(args.admission_fd) if args.admission_fd is not None else None

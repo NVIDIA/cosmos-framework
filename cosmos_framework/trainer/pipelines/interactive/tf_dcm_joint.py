@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Opt-in TF-dCM with one diffusion clock for RGB and LiDAR endpoints."""
+"""Opt-in TF-dCM with one diffusion clock for RGB, LiDAR and radar endpoints."""
 
 from __future__ import annotations
 
@@ -25,10 +25,11 @@ from cosmos_framework.trainer.pipelines.interactive.tf_dcm import (
     compute_endpoint_consistency_loss,
     sample_teacher_forcing_dcm_ladder,
 )
+from cosmos_framework.trainer.pipelines.mot.modality_reduction import reduce_global_modality_activity
 
 
 class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
-    """Distill both sensors while retaining the original RGB-only model class."""
+    """Distill available sensors while retaining the original RGB-only model class."""
 
     @override
     def _denoise_with_replayed_tf(
@@ -38,11 +39,11 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
         gen_data_clean: GenerationDataClean,
         tf_memory: TeacherForcingMemoryState,
     ) -> dict:
-        """Preserve RGB and LiDAR roles in the packer's per-sample replay order."""
+        """Preserve sensor roles in the packer's per-sample replay order."""
         if getattr(tf_memory, "selected_clean_gen_token_indexes", None) is not None:
             if getattr(noisy_pack, "teacher_forcing_original_condition_masks_sensors", None) is None:
-                # Each sample stores its RGB items before its LiDAR items. A global
-                # concatenation of the two modality lists would mix sample owners.
+                # Each sample stores RGB, LiDAR and radar items in that order. A global
+                # concatenation of modality lists would mix sample owners.
                 noisy_pack.teacher_forcing_original_condition_masks_sensors = [
                     item.condition_mask.clone()
                     for sample in build_interactive_multiview_mask_items(noisy_pack)
@@ -52,9 +53,9 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
 
     @staticmethod
     def _joint_condition_masks(packed: PackedSequence) -> dict[str, list[torch.Tensor]]:
-        """Read per-item masks without folding LiDAR sweeps into camera frames."""
+        """Read per-item masks without folding sensor sweeps into camera frames."""
         masks: dict[str, list[torch.Tensor]] = {}
-        for modality in ("vision", "lidar"):
+        for modality in ("vision", "lidar", "radar"):
             stream = getattr(packed, modality)
             if stream is not None:
                 if not isinstance(stream.condition_mask, list):
@@ -142,7 +143,7 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
         rf_config = self.config.rectified_flow_training_config
         total = torch.zeros((), **self.tensor_kwargs_fp32)  # []
         losses: dict[str, torch.Tensor] = {}
-        for modality in ("vision", "lidar"):
+        for modality in ("vision", "lidar", "radar"):
             values = predictions.get(f"preds_{modality}")
             if modality in masks and any(bool((mask != 1).any()) for mask in masks[modality]):
                 loss, per_item = compute_endpoint_consistency_loss(
@@ -154,9 +155,15 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
                 )  # [], [B_items]
                 losses[f"tf_dcm_loss_{modality}_per_instance"] = per_item  # [B_items]
                 losses[f"flow_matching_loss_{modality}_per_instance"] = per_item  # [B_items]
-            elif values is not None:
+            elif values:
                 loss = sum(value.sum() for value in values) * 0.0  # []
-            elif modality == "lidar" and self.config.lidar_state_ch is None:
+                if modality == "vision":
+                    # SigmaLossAnalysis expects one value per camera item even on RGB-to-sensor
+                    # batches. Keep the connected scalar above for backward and emit zeros for logging.
+                    losses["flow_matching_loss_vision_per_instance"] = torch.zeros(
+                        len(masks["vision"]), **self.tensor_kwargs_fp32
+                    )  # [B_items]
+            elif modality != "vision" and getattr(self.config, f"{modality}_state_ch") is None:
                 continue
             else:
                 raise ValueError(f"Joint TF-dCM requires connected {modality} predictions.")
@@ -165,6 +172,8 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
                 scale = rf_config.image_loss_scale
             if modality == "lidar" and rf_config.lidar_loss_scale is not None:
                 scale = rf_config.lidar_loss_scale
+            if modality == "radar" and rf_config.radar_loss_scale is not None:
+                scale = rf_config.radar_loss_scale
             total = total + loss * scale  # []
             losses[f"tf_dcm_loss_{modality}"] = loss  # []
             losses[f"flow_matching_loss_{modality}"] = loss  # []
@@ -176,10 +185,12 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
     def _training_step_teacher_forcing_dcm(
         self, data_batch: dict[str, torch.Tensor], iteration: int
     ) -> tuple[dict[str, Any], torch.Tensor]:
-        """Advance both sensors on the teacher ODE before comparing student endpoints."""
+        """Advance all available sensors on the teacher ODE before comparing student endpoints."""
+        from cosmos_framework.runtime.manifests.mot_training import packed_modality_activity
+
         text, plans, clean, memory_info, resolutions, _ = self._get_training_inputs(data_batch, iteration)
         if self.config.sound_gen or self.config.action_gen:
-            raise ValueError("Joint TF-dCM supports RGB/LiDAR generation with conditioning-only actions.")
+            raise ValueError("Joint TF-dCM supports RGB, LiDAR and radar generation with conditioning-only actions.")
         if memory_info.get("use_rolling_kv_cache", False):
             raise ValueError("Joint TF-dCM requires independent teacher and student replay caches.")
         shift = self._resolve_teacher_forcing_dcm_shift(
@@ -205,6 +216,14 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
         )
         self.pipeline._validate_teacher_forcing_pack(packed)
         masks = self._joint_condition_masks(packed)
+        # Capture input and target roles before clean replay rewrites the pack. The optimizer
+        # needs the union across ranks and microbatches, while metrics use local targets.
+        inputs, targets_present = packed_modality_activity(packed, packed.vision_is_image, clean.is_image_batch)
+        group, group_size = self._loss_averaging_group()
+        global_inputs, global_targets = reduce_global_modality_activity(
+            inputs, targets_present, device=timesteps.device, group=group, gradient_average_size=group_size
+        )  # [6], [6]
+        self._record_optimizer_window_modality_activity(global_inputs, global_targets)
         guidance = self.pipeline.config.teacher_forcing_dcm_teacher_guidance
         if guidance < 1.0:
             raise ValueError("Joint TF-dCM teacher guidance must be at least one.")
@@ -235,7 +254,12 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
             for modality in masks
         }  # modality -> [B_items,1]
         noised = self._add_noise_to_input(
-            clean, packed, item_sigmas["vision"], sigmas_lidar=item_sigmas.get("lidar"), iteration=iteration
+            clean,
+            packed,
+            item_sigmas["vision"],
+            sigmas_lidar=item_sigmas.get("lidar"),
+            sigmas_radar=item_sigmas.get("radar"),
+            iteration=iteration,
         )
         initial_sigmas = self._joint_sigma_masks(sigmas[:, :1], clean, masks)  # modality -> list[[T,1,1]]
         initial = {
@@ -325,6 +349,7 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
         loss = loss + auxiliary  # []
         losses.update(auxiliary_losses)
         output = {
+            "_modality_target_presence": targets_present,
             "x0": clean.x0_tokens_vision,
             "xt": final_noised.xt_tokens_vision,
             "sigma": _expand_per_sample_to_per_vision_item(
@@ -333,11 +358,13 @@ class TeacherForcingJointDCMExecutor(TeacherForcingDCMExecutor):
             "model_pred": final_prediction["preds_vision"],
             "condition_mask_vision": masks["vision"],
             "condition_mask_lidar": masks.get("lidar"),
+            "condition_mask_radar": masks.get("radar"),
             "condition_mask_action": final_pack.action.condition_mask if final_pack.action else None,
             "und_token_length": final_pack.text_indexes.shape[0],
             "gen_token_length": final_pack.sequence_length - final_pack.text_indexes.shape[0],
             "vision_token_length": len(final_pack.vision.sequence_indexes),
             "lidar_token_length": len(final_pack.lidar.sequence_indexes) if final_pack.lidar else 0,
+            "radar_token_length": len(final_pack.radar.sequence_indexes) if final_pack.radar else 0,
             "action_token_length": len(final_pack.action.sequence_indexes) if final_pack.action else 0,
             "sound_token_length": 0,
             "is_image_batch": clean.is_image_batch,

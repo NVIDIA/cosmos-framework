@@ -15,6 +15,8 @@ import torch
 from cosmos_framework.posttrain.algorithm.agent_grpo import make_recorded_objective
 from cosmos_framework.posttrain.algorithm.primitives.objective import OBJECTIVE_WEIGHT_SUM
 from cosmos_framework.posttrain.config.rl import GRPOConfig
+from cosmos_framework.posttrain.control.loop.agent_admission import group_decision
+from cosmos_framework.posttrain.control.loop.group_filter import GroupFilterConfig
 from cosmos_framework.posttrain.data.packer.agent_episode import (
     EPISODE_TRAINED_TOKENS,
     UPDATE_ROW_WEIGHT,
@@ -227,7 +229,8 @@ def test_a_kl_objective_refuses_to_run_without_its_reference(tmp_path: Path) -> 
         make_recorded_objective(SimpleNamespace(**{**vars(GSPO), "trajectory_selection": "shortest"}))
 
 
-def test_seq_mean_token_mean_with_all_segments_normalizes_by_episode_tokens_over_batch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("loss_type", ["seq-mean-token-mean", "token-mean"])
+def test_multi_segment_gspo_matches_episode_and_global_token_means(tmp_path: Path, loss_type: str) -> None:
     # Episode 0 has 3 segments (pre-compaction, compaction, post-compaction: 3 + 2 + 4 = 9 trained tokens).
     # Episode 1 has 1 segment (2 trained tokens). Update B = 4 (two filtered episodes kept no rows).
     ep0_plans = [
@@ -240,20 +243,24 @@ def test_seq_mean_token_mean_with_all_segments_normalizes_by_episode_tokens_over
     for index, (plans, adv) in enumerate(((ep0_plans, 1.2), (ep1_plans, -0.8))):
         directory = write_episode(tmp_path / f"m{index}", plans, session_id=f"m{index}")
         ep = read_episode(directory, weight_version=3, sampling=SamplingContract(temperature=1.0), max_tokens=64)
-        traj = episode_trajectory(ep, reward=0.0, group_id="g", episode_id=f"m{index}")
+        # Different prompt totals expose an accidental mean of prompt means.
+        traj = episode_trajectory(ep, reward=0.0, group_id=f"g{index}", episode_id=f"m{index}")
         for tr in traj.transitions:
             tr.advantage = adv
         episodes.append(traj)
     rows = segment_rows(episodes, update_episodes=4)
     assert len(rows) == 4
     model, reference = ToyPolicy(), ToyPolicy(seed=1, scale=3.0)
-    cfg = SimpleNamespace(**{**vars(GSPO), "trajectory_selection": "all", "use_rollout_logprobs_for_loss": True})
+    cfg = SimpleNamespace(
+        **{**vars(GSPO), "loss_type": loss_type, "trajectory_selection": "all", "use_rollout_logprobs_for_loss": True}
+    )
     objective = make_recorded_objective(cfg)
+    assert objective.identity["loss_type"] == loss_type
     objective.reference_scorer.attach(reference)
     window = _window(objective, model, rows)
     window_grads = _grads(model, window)
 
-    # Independent reference: L = (1 / B) * sum_e (1 / M_e) * sum_{r in e} sum_{t in r} l_{r,t}.
+    # Compute the reference from full logits, keeping the GSPO ratio local to each segment.
     from cosmos_framework.posttrain.algorithm.primitives.policy_gradient import clipped_policy_gradient_loss
 
     by_ep: dict[str, list[torch.Tensor]] = {"m0": [], "m1": []}
@@ -280,7 +287,10 @@ def test_seq_mean_token_mean_with_all_segments_normalizes_by_episode_tokens_over
             kl_value_clamp=10.0,
         )
         by_ep[ep_id].append(per_tok)
-    expected = (torch.cat(by_ep["m0"]).mean() + torch.cat(by_ep["m1"]).mean()) / 4.0
+    if loss_type == "token-mean":
+        expected = torch.cat(by_ep["m0"] + by_ep["m1"]).mean()
+    else:
+        expected = (torch.cat(by_ep["m0"]).mean() + torch.cat(by_ep["m1"]).mean()) / 4.0
     expected_grads = _grads(model, expected)
     assert float(window) == pytest.approx(float(expected), rel=1e-5)
     for ours, theirs in zip(window_grads, expected_grads, strict=True):
@@ -312,6 +322,33 @@ def _attempt(tmp_path: Path, name: str, group: str, reward: float | None, except
         directory = str(write_episode(tmp_path / name, PLANS[0], session_id=name))
     status = "completed" if exception is None and reward is not None else "failed"
     return AttemptRecord(name, group, status, reward, directory, exception_type=exception)
+
+
+@pytest.mark.parametrize("filters", [("timeout",), ("env_setup_failed",), ()])
+def test_direct_provider_timeout_matches_verifier_admission(tmp_path: Path, filters: tuple[str, ...]) -> None:
+    scored = [_attempt(tmp_path, f"a{i}", "A", reward) for i, reward in enumerate((1.0, 0.0, 1.0))]
+    late = _attempt(tmp_path, "late", "A", None, "VerifierTimeoutError")
+    for exception in ("VerifierTimeoutError", "DirectProviderTimeout"):
+        attempts = [*scored, dataclasses.replace(late, exception_type=exception)]
+        role = AgentEpisodeRole(
+            SamplingContract(temperature=1.0),
+            64,
+            4,
+            selection="longest",
+            trajectory_filter=filters,
+            score_timeouts=False,
+        )
+        verdicts = role.admit(attempts, 3)
+        admitted = "timeout" in filters
+        assert [v.admitted for v in verdicts] == [True, True, True, admitted]
+        if not admitted:
+            with pytest.raises(ValueError, match="not admitted"):
+                role.rows(attempts)
+            continue
+        assert verdicts[-1].filtered == "timeout"
+        advantages = {row.id.split("/")[0]: row.transitions[0].advantage for row in role.rows(attempts)}
+        assert set(advantages) == {a.episode_id for a in attempts}
+        assert advantages["late"] == 0.0  # KL only
 
 
 def test_filtered_group_advantages_equal_verl(tmp_path: Path) -> None:
@@ -409,6 +446,147 @@ def test_scored_timeouts_train_with_their_score_in_the_baseline(tmp_path: Path) 
     ).identity
     assert identity["score_timeouts"] is True and identity["trajectory_filter"] == ["env_setup_failed"]
     assert "score_timeouts" not in make_recorded_objective(GSPO).identity
+
+
+def test_unified_admission_preserves_group_mass_and_only_trains_valid_timeouts(tmp_path: Path) -> None:
+    attempts = [
+        _attempt(tmp_path, "clean", "A", 0.0),
+        _attempt(tmp_path, "late", "A", 1.0, "AgentTimeoutError"),
+        _attempt(tmp_path, "trial", "A", None, "TrialTimeoutError", trace=False),
+        _attempt(tmp_path, "unscored", "A", None, "AgentTimeoutError"),
+        AttemptRecord("empty", "A", "completed", 1.0, str(write_episode(tmp_path / "empty", []))),
+    ]
+    # One additional missing slot contributes to B just like the rowless slots above.
+    group_size = len(attempts) + 1
+    for policy, filters in ((None, ()), (None, ("timeout",)), ("score", ()), ("zero", ()), ("filter", ("timeout",))):
+        role = AgentEpisodeRole(
+            SamplingContract(temperature=1.0),
+            64,
+            group_size,
+            unified_admission=True,
+            selection="longest",
+            agent_timeout_policy=policy,
+            trajectory_filter=filters,
+            score_timeouts=policy in ("zero", "score"),
+            correction=1,
+        )
+        verdicts = role.admit(attempts, 3)
+        kl_only = "timeout" in filters
+        assert all(v.admitted for v in verdicts)
+        assert [v.filtered for v in verdicts] == [
+            None,
+            "timeout" if kl_only else None,
+            "trial_timeout",
+            "env_setup_failed",
+            "no_training_content",
+        ]
+        assert role.masking(attempts)["informative_groups"] == int(not kl_only and policy != "zero")
+        rows = role.rows(attempts)
+        assert [row.session for row in rows] == ["clean", "late"]
+        expected = filtered_grpo_advantage([0.0, float(policy != "zero")], ["A", "A"], [False, kl_only])
+        assert [row.transitions[0].advantage for row in rows] == pytest.approx(expected, abs=1e-6)
+        model, reference = ToyPolicy(), ToyPolicy(seed=1, scale=3.0)
+        objective = make_recorded_objective(GSPO)
+        objective.reference_scorer.attach(reference)
+        ours = _window(objective, model, rows)
+        target = _verl(model, reference, rows, recorded_old=False, batch=group_size)
+        torch.testing.assert_close(ours, target)
+        for actual, wanted in zip(_grads(model, ours), _grads(model, target), strict=True):
+            torch.testing.assert_close(actual, wanted, rtol=1e-5, atol=1e-8)
+
+
+def test_mixed_draw_keeps_tied_group_kl_and_full_slot_denominator(tmp_path: Path) -> None:
+    # A ties after applying the timeout reward policy. B remains informative.
+    attempts = [
+        _attempt(tmp_path, "a0", "A", 0.0),
+        _attempt(tmp_path, "a1", "A", 1.0, "AgentTimeoutError"),
+        _attempt(tmp_path, "a2", "A", None, "TrialTimeoutError", trace=False),
+        _attempt(tmp_path, "b0", "B", 0.0),
+        _attempt(tmp_path, "b1", "B", 1.0),
+        _attempt(tmp_path, "b2", "B", None, "TrialTimeoutError", trace=False),
+    ]
+    for exact in (True, False):
+        role = AgentEpisodeRole(
+            SamplingContract(1.0),
+            64,
+            3,
+            selection="longest",
+            score_timeouts=True,
+            agent_timeout_policy="zero",
+            correction=1,
+            unified_admission=True,
+        )
+        verdicts = role.admit(attempts, 3, exact_version=exact)
+        assert all(v.admitted for v in verdicts)
+        assert role.masking(attempts)["informative_groups"] == 1
+        config = SimpleNamespace(
+            group_size=3,
+            min_group_size=2,
+            unused_group_policy="retry",
+            max_group_retries=1,
+            group_filter=GroupFilterConfig(drop_all_zero=True),
+        )
+        assert group_decision(config, verdicts[:3], 0) == "retry"
+        assert group_decision(config, verdicts[3:], 0) == "keep"
+        config.min_group_size = 3
+        matched: list[str] = []
+        assert group_decision(config, verdicts[:3], 0, matched=matched) == "retry"
+        assert set(matched) == {"incomplete", "all_zero"}
+        assert group_decision(config, verdicts[3:], 1) == "drop"
+        config.unused_group_policy = "drop"
+        assert group_decision(config, verdicts[:3], 0) == "drop"
+        rows = role.rows(attempts)
+        assert [r.session for r in rows] == ["a0", "a1", "b0", "b1"]
+        assert [r.transitions[0].advantage for r in rows[:2]] == [0.0, 0.0]
+        assert {r.transitions[0].algo_extra["agent_update_row_weight"] for r in rows} == {6 / 4}
+
+        model, reference = ToyPolicy(), ToyPolicy(seed=1, scale=3.0)
+        objective = make_recorded_objective(GSPO)
+        objective.reference_scorer.attach(reference)
+        actual = _window(objective, model, rows)
+        expected = _verl(model, reference, rows, recorded_old=False, batch=6)
+        torch.testing.assert_close(actual, expected)
+        for grad, wanted in zip(_grads(model, actual), _grads(model, expected), strict=True):
+            torch.testing.assert_close(grad, wanted, rtol=1e-5, atol=1e-8)
+        kl = _window(objective, model, rows[:2])
+        assert kl.item() > 0 and any(g.abs().sum() > 0 for g in _grads(model, kl))
+
+
+def test_trial_deadline_is_an_independent_rowless_filter(tmp_path: Path) -> None:
+    peers = [_attempt(tmp_path, f"a{i}", "A", float(i % 2)) for i in range(7)]
+    expired = _attempt(tmp_path, "expired", "A", None, "TrialTimeoutError", trace=False)
+    attempts = [*peers, expired]
+    expected = filtered_grpo_advantage([a.reward or 0.0 for a in peers], ["A"] * len(peers), [False] * len(peers))
+    for policy in (None, "filter", "score", "zero"):
+        filters = ["env_setup_failed", "invalid_tokens"]
+        if policy in (None, "filter"):
+            filters.append("timeout")
+        for enabled in (False, True):
+            config = GRPOConfig(
+                agent_timeout_policy=policy,
+                score_timeouts=policy in ("score", "zero"),
+                trajectory_filter=filters + (["trial_timeout"] if enabled else []),
+            )
+            role = AgentEpisodeRole(
+                SamplingContract(temperature=1.0),
+                64,
+                len(attempts),
+                selection="longest",
+                trajectory_filter=tuple(config.trajectory_filter),
+                score_timeouts=config.score_timeouts,
+                agent_timeout_policy=config.agent_timeout_policy,
+                correction=1,
+            )
+            verdict = role.admit(attempts, 3)[-1]
+            assert verdict.admitted is enabled and verdict.reason == "trial_timeout"
+            if not enabled:
+                with pytest.raises(ValueError, match="not admitted"):
+                    role.rows(attempts)
+                continue
+            assert verdict.filtered == "trial_timeout"
+            rows = role.rows(attempts)
+            assert [row.id.split("/")[0] for row in rows] == [a.episode_id for a in peers]
+            assert [row.transitions[0].advantage for row in rows] == pytest.approx(expected, abs=1e-6)
 
 
 @pytest.mark.parametrize("policy", ["score", "zero", "filter"])
@@ -634,8 +812,9 @@ def _episode_mean_reference(
     batch: int,
     kl_beta: float = 0.001,
     episode_level_ratio: bool = False,
+    fixed_divisor: int | None = None,
 ) -> torch.Tensor:
-    """Independent Episode Mean reference: (1/B) Σ_e (1/N_e) Σ_{s,t} ℓ_{e,s,t} with per-segment GSPO ratio."""
+    """Sum token losses per episode and divide by its trained length or a common fixed divisor."""
     by_episode: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, float]]] = {}
     for row in rows:
         (transition,) = row.transitions
@@ -670,8 +849,58 @@ def _episode_mean_reference(
                 k3 = (torch.exp(diff) - diff - 1.0).clamp(-10.0, 10.0)
                 token_loss = token_loss + kl_beta * k3
             ep_sum = ep_sum + token_loss.sum()
-        total = total + ep_sum / ep_tokens
+        total = total + ep_sum / (ep_tokens if fixed_divisor is None else fixed_divisor)
     return total / batch
+
+
+def test_fixed_gspo_removes_inverse_length_weighting_on_failed_tokens(tmp_path: Path) -> None:
+    # Identical targets and uniform logits isolate the reduction. The target bias gradient sums
+    # the contributions of all trained tokens, so dividing it by length gives the per-token signal.
+    lengths = (2, 20)
+    target = 10
+    plans = tuple([SegmentPlan([([3, 4], [target] * length)])] for length in lengths)
+    rows = _multi_segment_rows(tmp_path, plans, [-1.0, -1.0], update_episodes=2)
+    model = ToyPolicy(scale=0.0)
+    for mode, expected_ratio in (("seq-mean-token-mean", 10.0), ("seq-mean-token-sum-fixed", 1.0)):
+        cfg = SimpleNamespace(**{**vars(GSPO), "loss_type": mode, "kl_beta": 0.0})
+        objective = make_recorded_objective(cfg, max_tokens=64)
+        penalties = []
+        for row, length in zip(rows, lengths, strict=True):
+            loss, _ = objective(model, [row])
+            (grad,) = torch.autograd.grad(loss, model.head.bias)  # [V]
+            penalties.append(grad[target].item() / length)
+        assert min(penalties) > 0
+        assert penalties[0] / penalties[1] == pytest.approx(expected_ratio)
+
+
+def test_fixed_gspo_preserves_batch_mass_and_uses_one_divisor_across_segments(tmp_path: Path) -> None:
+    # Two unequal failures, a KL-only episode and two filtered slots. A per-episode mean would
+    # give each token in the shorter failure twice the weight of a token in the longer one.
+    rows = _multi_segment_rows(tmp_path, MULTI_SEGMENT_PLANS, [-1.0, -1.0, 0.0], update_episodes=5)
+    model, reference = ToyPolicy(), ToyPolicy(seed=1)
+    cfg = SimpleNamespace(**{**vars(EPISODE_MEAN_GSPO), "loss_type": "seq-mean-token-sum-fixed"})
+    objective = make_recorded_objective(cfg, max_tokens=64)
+    objective.reference_scorer.attach(reference)
+    loss = _window(objective, model, rows)
+    expected = _episode_mean_reference(model, reference, rows, recorded_old=False, batch=5, fixed_divisor=64)
+    torch.testing.assert_close(loss, expected)
+    for got, want in zip(_grads(model, loss), _grads(model, expected), strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-8)
+
+
+def test_fixed_gspo_requires_a_positive_bound_and_pins_it_for_resume() -> None:
+    cfg = SimpleNamespace(**{**vars(GSPO), "loss_type": "seq-mean-token-sum-fixed"})
+    for invalid in (None, 0, -1, True):
+        with pytest.raises(ValueError, match="max_tokens"):
+            make_recorded_objective(cfg, max_tokens=invalid)
+    assert make_recorded_objective(cfg, max_tokens=64).identity != make_recorded_objective(cfg, max_tokens=128).identity
+    cfg.advantage_std_correction = 0
+    legacy = make_recorded_objective(cfg, max_tokens=64).identity
+    cfg.unbiased_advantage = False
+    assert make_recorded_objective(cfg, max_tokens=64).identity == legacy
+    cfg.unbiased_advantage = True
+    assert make_recorded_objective(cfg, max_tokens=64).identity != legacy
+    assert make_recorded_objective(GSPO, max_tokens=64).identity == make_recorded_objective(GSPO).identity
 
 
 @pytest.mark.parametrize("recorded_old", [False, True], ids=["pi_old_current", "pi_old_recorded"])
@@ -819,8 +1048,8 @@ def test_episode_mean_admission_counts_rowless_filtered_in_b_and_trains_timeout_
         torch.testing.assert_close(ours, theirs, rtol=1e-5, atol=1e-8)
 
 
-def _episode_mean_dp_worker(
-    rank: int, world_size: int, rendezvous_path: str, output_queue: object, rows_path: str
+def _agent_mean_dp_worker(
+    rank: int, world_size: int, rendezvous_path: str, output_queue: object, rows_path: str, loss_type: str
 ) -> None:
     import traceback
 
@@ -841,7 +1070,7 @@ def _episode_mean_dp_worker(
             [[rows[4]], [rows[5]], [], []],
         ]
         model, reference = ToyPolicy(), ToyPolicy(seed=1, scale=3.0)
-        objective = make_recorded_objective(EPISODE_MEAN_GSPO)
+        objective = make_recorded_objective(SimpleNamespace(**{**vars(EPISODE_MEAN_GSPO), "loss_type": loss_type}))
         objective.reference_scorer.attach(reference)
         # Capture pre-step normalized gradients cleanly via a zero-LR optimizer or step hook.
         captured_grads: list[torch.Tensor] = []
@@ -875,24 +1104,33 @@ def _episode_mean_dp_worker(
         output_queue.put((rank, {"loss": merged["train/loss"], "grads": avg_grads}))  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
         output_queue.put((rank, {"worker_error": traceback.format_exc()}))  # type: ignore[attr-defined]
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
-def test_episode_mean_uneven_dp_sharding_and_grad_accum(tmp_path: Path) -> None:
+@pytest.mark.parametrize("loss_type", ["seq-mean-token-mean", "token-mean"])
+def test_agent_mean_uneven_dp_sharding_and_grad_accum(tmp_path: Path, loss_type: str) -> None:
     from cosmos_framework.posttrain.tests.helpers.distributed import run_spawned_ranks
 
     rows = _multi_segment_rows(tmp_path, MULTI_SEGMENT_PLANS, [1.5, -0.7, 0.0], update_episodes=5)
     rows_path = tmp_path / "dp_rows.pt"
     torch.save(rows, rows_path)
     results = run_spawned_ranks(
-        _episode_mean_dp_worker,
+        _agent_mean_dp_worker,
         world_size=2,
         rendezvous_path=tmp_path / "rendezvous",
-        args=(str(rows_path),),
+        args=(str(rows_path), loss_type),
         timeout_seconds=120.0,
-        context="episode mean uneven DP",
+        context=f"{loss_type} uneven DP",
     )
     model, reference = ToyPolicy(), ToyPolicy(seed=1, scale=3.0)
-    ref_loss = _episode_mean_reference(model, reference, rows, recorded_old=False, batch=5)
+    if loss_type == "token-mean":
+        # Sum each episode without rescaling, then divide once by all trained tokens across both ranks.
+        tokens = sum(row.transitions[0].recorded.trained_tokens for row in rows)
+        ref_loss = _episode_mean_reference(model, reference, rows, recorded_old=False, batch=tokens, fixed_divisor=1)
+    else:
+        ref_loss = _episode_mean_reference(model, reference, rows, recorded_old=False, batch=5)
     ref_grads = _grads(model, ref_loss)
     for rank in (0, 1):
         assert results[rank]["loss"] == pytest.approx(float(ref_loss), rel=1e-5)

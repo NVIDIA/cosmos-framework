@@ -6,13 +6,11 @@
 The regression tests' recording denoiser gains the decoder stack the installer rewires
 (``language_model.model.layers``), so the route's real branch runs here: eligibility, the request-scoped dispatch
 install, one memory stack per guidance branch with its fill-then-gen-only sequence, and nothing of it for ineligible
-requests. One two-rank gloo session pins the production collective sequence beside the pre-existing shard-group one
-(``generate_latents_regression_test.py``): today's reductions plus the uint8 MIN agreement on the shard group and on the
-CFG-parallel pair at the fixed point after the seed broadcast and before the shard group's step-count MAX. The pinned
-sequence is legacy's minus one reduction legacy issues before it: the uint8 MIN of ``batched_cfg_fast_path`` over the shard
-group (``omni_mot_model.py:4212-4216``), which the shadow has no counterpart of — its ``batched_cfg`` is a process-wide
-setting equal on every rank by construction, so the MIN would always agree (RF-033-2 C, review L1 of MR-B). A
-four-rank session on a training mesh whose EP group spans two shard groups pins the third MIN, over the EP group.
+requests. One two-rank gloo session pins the production collective sequence of the sampling alignment
+(``sampling_batches.SamplingAlignment``) on the shard group and on the CFG-parallel pair: the int32 MIN of the request
+agreement and the uint8 MIN of text K/V eligibility after the seed broadcast, one int32 all-gather per solver call, and the
+final all-gather in which every rank reports its solver done. A four-rank session on a training mesh whose EP group spans
+two shard groups pins the same sequence over every rank.
 """
 
 from __future__ import annotations
@@ -236,8 +234,7 @@ def test_supplied_network_without_a_decoder_stack_warns_once_and_stays_uncached(
 #
 # One spawned gloo session runs three scenarios with the real-shaped network: ``dp_shard2`` (both ranks the same
 # eligible request), ``dp_shard2_mixed`` (rank 1 holds a two-prompt batch, ineligible, so the MIN turns both off) and
-# ``cfgp2`` (the pair splits the branches). Every ``all_reduce`` is recorded as in the shard-group session of
-# ``generate_latents_regression_test.py``.
+# ``cfgp2`` (the pair splits the branches). Every ``all_reduce`` and ``all_gather`` is recorded.
 
 _TWO_PROMPTS: dict[str, Any] = dict(prompts=["a cat", "a dog running"], seed=[7, 11], num_frames=1)
 # Each scenario: its ParallelDims keywords and one request per rank.
@@ -254,8 +251,8 @@ _SCENARIOS: dict[str, dict[str, Any]] = {
     "cfgp2": {"dims": dict(_INFERENCE_2, dp_shard=1, dp_replicate=2, cfgp=2), "requests": [T2I_REQUEST, T2I_REQUEST]},
 }
 # Online sampling on a training mesh whose EP group spans both dense shard groups: shard groups [0, 1] and [2, 3],
-# EP group [0, 1, 2, 3]. ``ep4_mixed`` gives the second shard group two-prompt (ineligible) requests, so only the EP
-# group's MIN tells the first one that its EP peers will run the understanding tower.
+# EP group [0, 1, 2, 3]. ``ep4_mixed`` gives the second shard group two-prompt (ineligible) requests, so only the
+# agreement over every rank tells the first one that its EP peers will run the understanding tower.
 _TRAINING_EP4: dict[str, Any] = dict(world_size=4, dp_shard=2, dp_replicate=2, cp=1, cfgp=1, ep=4)
 _EP_SCENARIOS: dict[str, dict[str, Any]] = {
     "ep4": {"dims": _TRAINING_EP4, "requests": [T2I_REQUEST] * 4},
@@ -275,6 +272,7 @@ def _worker(rank: int, directory: str, world_size: int, scenarios: dict[str, dic
     )
     report: dict[str, Any] = {"rank": rank, "scenarios": {}}
     real_all_reduce = torch.distributed.all_reduce
+    real_all_gather = torch.distributed.all_gather
     try:
         for name, scenario in scenarios.items():
             item: dict[str, Any] = {}
@@ -294,9 +292,12 @@ def _worker(rank: int, directory: str, world_size: int, scenarios: dict[str, dic
                         return "dp_shard"
                     if dims.cfgp_enabled and group is dims.cfgp_mesh.get_group():
                         return "cfgp"
+                    # Checked before EP: with world_size == ep the EP group is the WORLD group object.
+                    if group is dist.group.WORLD:
+                        return "world"
                     if dims.ep_enabled and group is dims.moe_mesh["ep"].get_group():
                         return "ep"
-                    return "world" if group is dist.group.WORLD else "other"
+                    return "other"
 
                 def spy_all_reduce(
                     tensor: torch.Tensor, op: Any = dist.ReduceOp.SUM, group: Any = None, async_op: bool = False
@@ -314,11 +315,29 @@ def _worker(rank: int, directory: str, world_size: int, scenarios: dict[str, dic
                     reductions.append(record)
                     return result
 
+                def spy_all_gather(
+                    tensors: list[torch.Tensor], tensor: torch.Tensor, group: Any = None, async_op: bool = False
+                ) -> Any:
+                    record = {
+                        "op": "GATHER",
+                        "group": group_label(group),
+                        "group_size": dist.get_world_size(group),
+                        "dtype": str(tensor.dtype),
+                        "sent": tensor.tolist(),
+                        "forwards_before": len(net.calls),
+                    }
+                    result = real_all_gather(tensors, tensor, group=group, async_op=async_op)
+                    record["value"] = [value.tolist() for value in tensors]
+                    reductions.append(record)
+                    return result
+
                 torch.distributed.all_reduce = spy_all_reduce
+                torch.distributed.all_gather = spy_all_gather
                 try:
                     latents = _run(executor, request)
                 finally:
                     torch.distributed.all_reduce = real_all_reduce
+                    torch.distributed.all_gather = real_all_gather
                 item.update(
                     forwards=len(net.calls),
                     reductions=reductions,
@@ -378,18 +397,27 @@ def _signature(item: dict[str, Any]) -> list[tuple[str, str, str, int]]:
     return [(r["op"], r["group"], r["dtype"], r["forwards_before"]) for r in item["reductions"]]
 
 
+def _aligned_sequence(group: str, forwards_per_step: int) -> list[tuple[str, str, str, int]]:
+    """Request MIN (schedule, batched CFG, CFG parallelism, call count), text-K/V MIN, one gather per solver call and the final all-done gather, on ``group``."""
+    return [
+        ("MIN", group, "torch.int32", 0),
+        ("MIN", group, "torch.uint8", 0),
+        *[("GATHER", group, "torch.int32", forwards_per_step * step) for step in range(STEPS)],
+        ("GATHER", group, "torch.int32", forwards_per_step * STEPS),
+    ]
+
+
 @pytest.mark.timeout(240)
-def test_shard_group_sequence_is_the_pinned_list_plus_the_min_agreement(
+def test_shard_group_sequence_is_the_two_min_agreements_and_one_gather_per_call(
     two_rank_reports: tuple[dict[str, Any], ...],
 ) -> None:
-    """dp_shard 2, both ranks eligible: MIN first, then today's step-count MAX and per-step guided MAX."""
+    """dp_shard 2, both ranks eligible: the two MINs, a gather before each guided step and the all-done gather."""
     for item in _scenario(two_rank_reports, "dp_shard2"):
-        assert _signature(item) == [
-            ("MIN", "dp_shard", "torch.uint8", 0),
-            ("MAX", "dp_shard", "torch.int32", 0),
-            *[("MAX", "dp_shard", "torch.uint8", 2 * step) for step in range(STEPS)],
-        ]
-        assert [r["value"] for r in item["reductions"]] == [[1], [STEPS], *[[1]] * STEPS]
+        assert _signature(item) == _aligned_sequence("dp_shard", 2)
+        values = [r["value"] for r in item["reductions"]]
+        # The schedule is allowed, batched CFG and the CFG-parallel split are off, one sampling call; text K/V reuse is on.
+        assert values[:2] == [[1, 0, 0, 1, -1], [1]]
+        assert values[2:] == [[[1, 0, 0, 0]] * 2] * STEPS + [[[1, 0, 1, 0]] * 2]
         assert item["forwards"] == 2 * STEPS and item["restored"] and item["equal"]
         stacks: dict[int, list[bool]] = {}
         for record in item["memories"]:
@@ -402,34 +430,26 @@ def test_shard_group_sequence_is_the_pinned_list_plus_the_min_agreement(
 def test_shard_group_min_turns_both_ranks_off_when_one_is_ineligible(
     two_rank_reports: tuple[dict[str, Any], ...],
 ) -> None:
-    """dp_shard 2, rank 1 holds a two-prompt batch: the MIN carries 0 to both ranks; no memory, no install."""
+    """dp_shard 2, rank 1 holds a two-prompt batch: the text-K/V MIN carries 0 to both ranks; no memory, no install."""
     rank0, rank1 = _scenario(two_rank_reports, "dp_shard2_mixed")
     for rank, item in enumerate((rank0, rank1)):
-        reductions = item["reductions"]
-        assert (reductions[0]["op"], reductions[0]["group"], reductions[0]["dtype"]) == (
-            "MIN",
-            "dp_shard",
-            "torch.uint8",
-        )
-        assert reductions[0]["sent"] == [int(rank == 0)] and reductions[0]["value"] == [0]
-        assert [(r["op"], r["dtype"]) for r in reductions[1:]] == [
-            ("MAX", "torch.int32"),
-            *[("MAX", "torch.uint8")] * STEPS,
-        ]
+        assert _signature(item) == _aligned_sequence("dp_shard", 2)
+        text_kv = item["reductions"][1]
+        assert text_kv["sent"] == [int(rank == 0)] and text_kv["value"] == [0]
         assert item["memories"] and all(not record["present"] for record in item["memories"])
         assert all(record["dispatch"] == "dispatch_attention" for record in item["memories"])
         assert item["restored"] and item["equal"]
 
 
 @pytest.mark.timeout(240)
-def test_cfg_parallel_pair_agrees_once_and_each_rank_fills_its_own_branch(
+def test_cfg_parallel_pair_needs_no_agreement_and_each_rank_fills_its_own_branch(
     two_rank_reports: tuple[dict[str, Any], ...],
 ) -> None:
-    """cfgp 2: one MIN on the pair before the solver; rank 0 caches the conditional, rank 1 the unconditional."""
+    """cfgp 2: the pair holds one request, so it makes the same choices without an alignment collective; rank 0
+    caches the conditional, rank 1 the unconditional."""
     rank0, rank1 = _scenario(two_rank_reports, "cfgp2")
     for item in (rank0, rank1):
-        assert _signature(item) == [("MIN", "cfgp", "torch.uint8", 0)]
-        assert item["reductions"][0]["value"] == [1] and item["reductions"][0]["group_size"] == 2
+        assert _signature(item) == []
         assert item["forwards"] == STEPS and item["restored"] and item["equal"]
         assert [record["gen_only"] for record in item["memories"]] == [False] + [True] * (STEPS - 1)
         assert len({record["stack"] for record in item["memories"]}) == 1
@@ -437,30 +457,25 @@ def test_cfg_parallel_pair_agrees_once_and_each_rank_fills_its_own_branch(
 
 
 @pytest.mark.timeout(240)
-def test_ep_group_agrees_after_the_shard_group(four_rank_ep_reports: tuple[dict[str, Any], ...]) -> None:
-    """dp_shard 2 x dp_replicate 2, ep 4, all ranks eligible: the EP MIN follows the shard MIN; every rank caches."""
+def test_ep_aligns_over_every_rank(four_rank_ep_reports: tuple[dict[str, Any], ...]) -> None:
+    """dp_shard 2 x dp_replicate 2, ep 4, all ranks eligible: every agreement is over all four ranks; every rank caches."""
     for item in _scenario(four_rank_ep_reports, "ep4"):
-        assert _signature(item) == [
-            ("MIN", "dp_shard", "torch.uint8", 0),
-            ("MIN", "ep", "torch.uint8", 0),
-            ("MAX", "dp_shard", "torch.int32", 0),
-            *[("MAX", "dp_shard", "torch.uint8", 2 * step) for step in range(STEPS)],
-        ]
+        assert _signature(item) == _aligned_sequence("world", 2)
         assert item["reductions"][1]["group_size"] == 4 and item["reductions"][1]["value"] == [1]
         assert item["forwards"] == 2 * STEPS and item["restored"] and item["equal"]
         assert all(record["present"] for record in item["memories"])
 
 
 @pytest.mark.timeout(240)
-def test_ep_group_min_turns_off_a_shard_group_whose_ep_peers_are_ineligible(
+def test_ep_min_turns_off_a_shard_group_whose_ep_peers_are_ineligible(
     four_rank_ep_reports: tuple[dict[str, Any], ...],
 ) -> None:
-    """Shard group [0, 1] is eligible and [2, 3] is not: the shard MINs disagree ([1, 1, 0, 0]) and the EP MIN carries
-    0 to all four ranks, so no rank skips the understanding tower its EP peers run."""
+    """Shard group [0, 1] is eligible and [2, 3] is not: the MIN over every rank carries 0 to all four ranks, so no
+    rank skips the understanding tower its EP peers run."""
     items = _scenario(four_rank_ep_reports, "ep4_mixed")
-    assert [item["reductions"][0]["value"] for item in items] == [[1], [1], [0], [0]]
+    assert [item["reductions"][1]["sent"] for item in items] == [[1], [1], [0], [0]]
     for item in items:
-        assert [(r["op"], r["group"]) for r in item["reductions"][:2]] == [("MIN", "dp_shard"), ("MIN", "ep")]
+        assert _signature(item) == _aligned_sequence("world", 2)
         assert item["reductions"][1]["value"] == [0]
         assert item["memories"] and all(not record["present"] for record in item["memories"])
         assert all(record["dispatch"] == "dispatch_attention" for record in item["memories"])

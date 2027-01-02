@@ -40,7 +40,10 @@ def _install_config_helper(
     get_config_module: object,
     override: object,
 ) -> None:
+    from cosmos_framework.configs.base.config import _call_config_factory
+
     config_helper = ModuleType("cosmos_framework.configs.base.config")
+    setattr(config_helper, "_call_config_factory", _call_config_factory)
     config_helper._HYDRA_LOCK = lock
     config_helper.get_config_module = get_config_module
     config_helper.override = override
@@ -189,3 +192,41 @@ def test_load_config_preserves_exception_timing_and_releases_the_lock(
     assert events == ["lock.enter", *expected_stages[: expected_stages.index(failure_stage) + 1], "lock.exit"]
     assert lock.exit_exception is failure
     assert not lock.active
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_explicit_experiment_module_reports_unsupported_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.configs.base import config as config_helper
+
+    monkeypatch.setattr(assembly, "TRAINING", True)
+    monkeypatch.setattr(config_helper, "get_config_module", lambda _: "test_config")
+    monkeypatch.setattr(assembly.importlib, "import_module", lambda _: SimpleNamespace(make_config=lambda: None))
+    with pytest.raises(ValueError, match=r"test_config.make_config\(\) does not accept experiment_module"):
+        assembly.load_config("recipe.py", "recipe", experiment_module="experiments")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.skipif(not assembly.TRAINING, reason="Training config store required.")
+def test_compose_same_experiment_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    import attrs
+
+    from cosmos_framework.configs.base import config as config_helper
+    from cosmos_framework.testing.hydra_isolation import isolated_hydra_config_store
+
+    @attrs.define
+    class SetupRecipe:
+        experiment: str = ""
+        seed: int = 0
+
+    module = ModuleType("radar_setup_test_recipe")
+    setattr(module, "make_config", SetupRecipe)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(config_helper, "get_config_module", lambda _: module.__name__)
+    with isolated_hydra_config_store():
+        first = assembly.load_config("recipe.py", "radar", overrides=["seed=17"])
+        second = assembly.load_config("recipe.py", "radar", overrides=["seed=19"])
+    assert first is not second
+    assert attrs.asdict(first) == {"experiment": "radar", "seed": 17}
+    assert attrs.asdict(second) == {"experiment": "radar", "seed": 19}

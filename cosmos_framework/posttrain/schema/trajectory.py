@@ -259,15 +259,14 @@ class RecordedSegment:
 
     The serving proxy records each segment as the exact token sequence the engine scored, an
     unshifted loss mask (1 where the policy sampled the token) and the sampled logprobs in the
-    service's recorded mode; ``segments/<index:06d>.json`` under ``directory`` holds it and ``sha256`` pins those
-    bytes. The processed media of the segment are the ``features`` of its last request
-    (``requests/<last_request_id>/input.json``), whose prompt covers every earlier one. Training
-    ranks materialize the row from these files (``data/packer/agent_episode.py``), so the control
-    plane carries no token arrays or pixels.
+    service's recorded mode. For files, ``sha256`` pins the bytes of ``segments/<index:06d>.json``
+    under ``directory``. For Full TQ, ``directory`` holds the episode URI and ``sha256`` is the digest in
+    the segment key. Training ranks fetch the row and the processed media of its last request,
+    whose prompt covers every earlier one. The control plane carries no token arrays or pixels.
 
     ``failed`` marks a generation the proxy refused after sampling (a malformed tool call, say): it
-    owns no segment, so the row is that request's prompt plus its sampled tokens, and ``sha256`` pins
-    its request record in ``trace.json`` (``index`` is -1).
+    owns no segment, so the row is that request's prompt plus its sampled tokens (``index`` is -1).
+    The digest identifies the request record in ``trace.json`` or the TQ episode index containing it.
 
     ``excluded_spans`` lists sampled ranges ``(start, length)`` retained as context only. The stored
     recording stays intact; replay removes these ranges from the loss mask and behavior logprobs.

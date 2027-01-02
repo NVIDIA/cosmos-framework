@@ -4,10 +4,9 @@
 """Sampling-batch helpers of ``MoTPipelineExecutor.generate_latents``.
 
 Pure functions and small dataclasses without executor state: the per-sample
-request geometry, the FSDP shard group's reductions, the doubled context of
-batched CFG and the solver-call alignment across a shard group. Each helper
-keeps the exact collectives, dtypes, order and messages of the executor body it
-was lifted from (RF-031-b).
+request geometry, the doubled context of batched CFG and the alignment of the
+forward sequence across the ranks that share forward collectives
+(:class:`SamplingAlignment`).
 """
 
 from __future__ import annotations
@@ -72,43 +71,126 @@ def batch_geometry(
     return BatchGeometry(heights, widths, frame_counts, fps_values, is_image_batch)
 
 
-@dataclasses.dataclass(frozen=True)
-class ShardGroup:
-    """MAX reductions on the FSDP shard group (``dp_shard``); the local value without a group.
+@dataclasses.dataclass
+class SamplingAlignment:
+    """Keeps the ranks that share forward collectives on one forward sequence while sampling.
 
-    The original model keeps the shard group's collective sequence aligned with two
-    reductions: whether any rank's step is guided (per step) and the shard group's
-    maximum solver step count (once per call).
+    Every forward all-gathers the shard group's weights under FSDP and, under EP, exchanges tokens over the EP groups
+    and gathers expert weights over the expert-FSDP groups. Ranks that share those collectives must therefore run the
+    same forwards in the same order even when they hold different samples (throughput inference), or NCCL deadlocks.
+
+    ``group`` holds every such rank: all ranks under expert FSDP (the EP rows and expert-FSDP columns of the MoE mesh
+    together connect the job, and agreeing over overlapping groups one after another is not enough, e.g. dp_shard 3,
+    ep 4); else the dp_shard group, which nests with the (cfgp, cp) blocks that each hold one sample (the inferencer rejects layouts where they do not nest (``shard_groups_respect_replicas``)), so a
+    shard group either holds whole blocks or lies inside one; else ``None``. A (cfgp, cp) block alone needs no
+    agreement: its ranks hold one request and seeds, so they make the same choices. Inference EP without expert FSDP
+    stays inside one sample's CP group and adds nothing, so independent replicas stay independent.
+
+    Three agreements keep the sequence aligned:
+
+    1. :meth:`request`, first in every sampling call and in the same slot on every entry point: whether any rank
+       refuses the request, the static choices that change the forward count (batched CFG, CFG parallelism) and the
+       number of sampling calls the request still makes (a chunked Transfer request makes one per chunk), so ranks
+       whose requests make different numbers of calls fail together before any forward. :meth:`all_allow` then agrees
+       the text-K/V reuse.
+    2. :meth:`step`, first in every velocity call: whether any rank runs the guidance forwards this call, so a rank
+       whose own step is unguided still runs them (it returns its conditional velocity); it rejects mismatched
+       postprocess forward counts and a step any rank refuses, which would otherwise deadlock.
+    3. :meth:`pad`, after this rank's solver returns: discarded velocity calls until every rank's solver has returned,
+       so a rank with fewer solver calls (fewer steps, another solver) matches the longest. A padding rank reports it
+       in (2); the call in which every rank reports it is the last, and runs no forward. A padding rank repeats its
+       last call, so it reports that call's guidance (CFG ranks never switch branch, and with it their text K/V
+       stack, while a peer pads) and postprocess forward count: under control guidance, unequal step counts
+       pass only while every rank's control-guidance branches stay matched, and otherwise (2) rejects them.
     """
 
     group: torch.distributed.ProcessGroup | None
-    device: torch.device
+    device: torch.device | str | None
+    finished: bool = False
+    _padding: bool = False
 
     @classmethod
-    def of(cls, distributed: bool, parallel_dims: ParallelDims | None, device: torch.device) -> ShardGroup:
-        """The replica's shard group when the process group is initialised and ``dp_shard > 1``."""
-        group = (
-            parallel_dims.dp_shard_mesh.get_group()
-            if distributed and parallel_dims is not None and parallel_dims.dp_shard_enabled
-            else None
-        )
-        return cls(group, device)
+    def of(cls, parallel_dims: ParallelDims | None, device: torch.device | str | None) -> SamplingAlignment:
+        """The alignment group of ``parallel_dims`` (``None`` without an initialised process group)."""
+        if parallel_dims is None or not torch.distributed.is_initialized():
+            return cls(None, device)
+        if parallel_dims.ep_enabled and parallel_dims.dp_enabled:
+            # Expert FSDP gathers over one rank of every EP group, linking the whole job. Without it (inference with
+            # dp_shard 1), each EP group lies inside one CP group, which holds one sample, so EP links no replicas.
+            return cls(torch.distributed.group.WORLD, device)
+        return cls(parallel_dims.dp_shard_mesh.get_group() if parallel_dims.dp_shard_enabled else None, device)
 
-    def any(self, flag: bool) -> bool:
-        """Whether ``flag`` holds on any shard rank (uint8 MAX)."""
-        if self.group is None:
-            return flag
-        value = torch.tensor([flag], dtype=torch.uint8, device=self.device)
-        torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=self.group)
-        return bool(value.item())
+    def request(self, *flags: bool, calls: int = 1) -> tuple[bool, ...]:
+        """Whether each flag holds on every rank; raises on every rank if their remaining sampling calls differ.
 
-    def max(self, value: int) -> int:
-        """The largest ``value`` across the shard ranks (int32 MAX)."""
+        One int32 MIN over ``[flags..., calls, -calls]``, which yields the fewest and the most remaining calls.
+        """
         if self.group is None:
-            return value
-        values = torch.tensor([value], dtype=torch.int32, device=self.device)
-        torch.distributed.all_reduce(values, op=torch.distributed.ReduceOp.MAX, group=self.group)
-        return int(values.item())
+            return tuple(bool(flag) for flag in flags)
+        values = torch.tensor([*(int(flag) for flag in flags), calls, -calls], dtype=torch.int32, device=self.device)
+        torch.distributed.all_reduce(values, op=torch.distributed.ReduceOp.MIN, group=self.group)
+        *agreed, fewest, negative_most = values.tolist()
+        if fewest != -negative_most:
+            raise ValueError(
+                "Ranks that share forward collectives hold requests with different numbers of sampling calls "
+                f"(between {fewest} and {-negative_most} remain, e.g. Transfer clips with different chunk counts). "
+                "Give the ranks of each dp_shard and EP group requests with the same number of calls "
+                "or place these samples in independent groups."
+            )
+        return tuple(bool(value) for value in agreed)
+
+    def all_allow(self, *flags: bool) -> tuple[bool, ...]:
+        """Whether each flag holds on every rank of the group (one uint8 MIN)."""
+        if self.group is None:
+            return tuple(bool(flag) for flag in flags)
+        values = torch.tensor([int(flag) for flag in flags], dtype=torch.uint8, device=self.device)  # [F]
+        torch.distributed.all_reduce(values, op=torch.distributed.ReduceOp.MIN, group=self.group)
+        return tuple(bool(value) for value in values.tolist())
+
+    def step(self, needs_guidance: bool, postprocess_forwards: int = 0, refused: bool = False) -> bool:
+        """Whether this velocity call runs the guidance forwards; sets :attr:`finished` once every rank is padding.
+
+        ``refused`` reports that this rank rejects its step before any forward: the caller raises its own error after
+        this call, and every peer raises here, so no rank runs the step's forwards alone.
+        """
+        if self.group is None:
+            return needs_guidance
+        local = torch.tensor(
+            [int(needs_guidance), postprocess_forwards, int(self._padding), int(refused)],
+            dtype=torch.int32,
+            device=self.device,
+        )  # [4]
+        gathered = [torch.empty_like(local) for _ in range(torch.distributed.get_world_size(self.group))]  # list[[4]]
+        torch.distributed.all_gather(gathered, local, group=self.group)
+        rows = [row.tolist() for row in gathered]
+        refusing = [rank for rank, (_, _, _, rank_refused) in enumerate(rows) if rank_refused]
+        if refusing and not refused:
+            raise ValueError(
+                f"Group ranks {refusing} that share this request's forward collectives refused this sampling step; "
+                "refusing here too so those collectives stay aligned"
+            )
+        if refused:
+            return needs_guidance
+        if all(padding for _, _, padding, _ in rows):
+            self.finished = True
+            return False
+        forward_counts = [count for _, count, _, _ in rows]
+        if len(set(forward_counts)) != 1:
+            raise ValueError(
+                "Ranks that share forward collectives have different control-guidance branch schedules: "
+                f"postprocess forward counts by rank are {forward_counts}. "
+                "Use matching control-guidance activation schedules within each dp_shard and EP group "
+                "or place these samples in independent groups."
+            )
+        return any(guided for guided, _, _, _ in rows)
+
+    def pad(self, velocity_call: Callable[[], object]) -> None:
+        """Repeat the discarded ``velocity_call`` until every rank's solver has returned."""
+        if self.group is None:
+            return
+        self._padding = True
+        while not self.finished:
+            velocity_call()
 
 
 def doubled_context(
@@ -143,33 +225,3 @@ def split_doubled(both: list[torch.Tensor], n_items: int) -> tuple[list[torch.Te
     same way (``action_generation.split_doubled_streams``).
     """
     return split_doubled_streams(both, n_items)
-
-
-def aligned_steps_for(num_steps: int, fixed_step_config: Any | None) -> int:
-    """The solver's velocity calls per sample: ``num_steps`` for UniPC, the fixed-step schedule otherwise.
-
-    ``FixedStepSampler`` appends the terminal ``0.0`` to a configured ``t_list`` that
-    omits it and walks ``len(t_list) - 1`` steps of its own list, so the configured
-    list is normalised the same way before counting (the original counted the solver's list).
-    """
-    if fixed_step_config is None:
-        return num_steps
-    t_list = list(fixed_step_config.t_list)
-    if not t_list or t_list[-1] != 0.0:
-        t_list = t_list + [0.0]
-    return len(t_list) - 1
-
-
-def pad_solver_calls(
-    velocity_fn: Callable[[list[torch.Tensor], torch.Tensor], list[torch.Tensor]],
-    results: list[torch.Tensor],
-    first_timestep: torch.Tensor | None,
-    extra: int,
-) -> None:
-    """Issue ``extra`` discarded ``velocity_fn`` calls at the first timestep for a shard peer with more solver steps.
-
-    The calls are fed with the solver's per-sample streams; their velocities are discarded.
-    """
-    for _ in range(extra):
-        assert first_timestep is not None
-        velocity_fn(results, first_timestep)
